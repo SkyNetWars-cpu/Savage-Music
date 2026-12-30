@@ -2,6 +2,7 @@ package com.example.data.scanner
 
 import android.content.Context
 import android.net.Uri
+import java.io.BufferedInputStream
 import java.io.InputStream
 import java.nio.charset.Charset
 import kotlin.math.min
@@ -9,11 +10,31 @@ import kotlin.math.min
 /**
  * Decodes legacy Windows-1251 (CP1251) Russian tags and repairs common ID3 mojibake
  * (where CP1251 bytes were mistakenly read as ISO-8859-1 / Latin-1, e.g. "Àëëà Ïóãà÷¸âà").
+ *
+ * Optimized for large libraries:
+ * - Streaming ID3v2 parser skips huge APIC/GEOB/PRIV payloads without allocating 512 KB buffers.
+ * - Compares 4-byte frame IDs directly (zero String allocation per skipped frame).
+ * - Pure-ASCII fast paths avoid unnecessary CP1251/UTF-8 decoding and Cyrillic scoring.
+ * - Hoisted Regex & format Set eliminate per-track object allocations.
  */
 object Cp1251TagDecoder {
     private val cp1251: Charset = Charset.forName("windows-1251")
     private val iso88591: Charset = Charsets.ISO_8859_1
     private val utf8: Charset = Charsets.UTF_8
+
+    private val REPLAY_GAIN_REGEX = Regex("""([+-]?\d+(?:\.\d+)?)\s*dB""", RegexOption.IGNORE_CASE)
+    private val KNOWN_FORMATS = setOf("FLAC", "WAV", "OGG", "OPUS", "MP3", "M4A", "AAC")
+
+    private const val MAX_HEADER_SCAN_BYTES = 512 * 1024
+    private const val MAX_TEXT_FRAME_BYTES = 4096
+    private const val MAX_TXXX_FRAME_BYTES = 2048
+    private const val EARLY_STOP_AFTER_CORE_BYTES = 64 * 1024
+
+    // Pre-encoded ASCII 4-byte IDs
+    private const val ID_TIT2 = ('T'.code shl 24) or ('I'.code shl 16) or ('T'.code shl 8) or '2'.code
+    private const val ID_TPE1 = ('T'.code shl 24) or ('P'.code shl 16) or ('E'.code shl 8) or '1'.code
+    private const val ID_TALB = ('T'.code shl 24) or ('A'.code shl 16) or ('L'.code shl 8) or 'B'.code
+    private const val ID_TXXX = ('T'.code shl 24) or ('X'.code shl 16) or ('X'.code shl 8) or 'X'.code
 
     data class ParsedId3Tags(
         val title: String? = null,
@@ -31,23 +52,32 @@ object Cp1251TagDecoder {
         val trimmed = raw.trim().trim('\u0000')
         if (trimmed.isEmpty()) return ""
 
-        // If already contains genuine Russian Cyrillic characters, keep it unless it's UTF-8-as-CP1251
-        val cyrillicCount = trimmed.count { it in '\u0400'..'\u04FF' }
-        val extendedLatinCount = trimmed.count { it in '\u00C0'..'\u00FF' || it == '\u00A8' || it == '\u00B8' }
-
-        if (cyrillicCount == 0 && extendedLatinCount >= 2) {
-            // Only convert if every char fits inside ISO-8859-1 single-byte range
-            if (trimmed.all { it.code <= 0xFF }) {
-                val bytes = trimmed.toByteArray(iso88591)
-                val asCp1251 = String(bytes, cp1251).trim()
-                val asUtf8 = runCatching { String(bytes, utf8).trim() }.getOrDefault("")
-                if (scoreCyrillicText(asUtf8) > scoreCyrillicText(asCp1251) && scoreCyrillicText(asUtf8) >= 2) {
-                    return asUtf8
-                }
-                if (scoreCyrillicText(asCp1251) >= 2) {
-                    return asCp1251
+        // Fast-path: pure ASCII strings never contain mojibake.
+        var hasNonAscii = false
+        var cyrillicCount = 0
+        var extendedLatinCount = 0
+        var allFitsByte = true
+        for (i in 0 until trimmed.length) {
+            val code = trimmed[i].code
+            if (code >= 0x80) {
+                hasNonAscii = true
+                if (code > 0xFF) allFitsByte = false
+                when {
+                    code in 0x0400..0x04FF -> cyrillicCount++
+                    code in 0x00C0..0x00FF || code == 0x00A8 || code == 0x00B8 -> extendedLatinCount++
                 }
             }
+        }
+        if (!hasNonAscii) return trimmed
+
+        if (cyrillicCount == 0 && extendedLatinCount >= 2 && allFitsByte) {
+            val bytes = trimmed.toByteArray(iso88591)
+            val asCp1251 = String(bytes, cp1251).trim()
+            val cpScore = scoreCyrillicText(asCp1251)
+            val asUtf8 = runCatching { String(bytes, utf8).trim() }.getOrDefault("")
+            val utfScore = scoreCyrillicText(asUtf8)
+            if (utfScore > cpScore && utfScore >= 2) return asUtf8
+            if (cpScore >= 2) return asCp1251
         }
         return trimmed
     }
@@ -57,10 +87,11 @@ object Cp1251TagDecoder {
      */
     internal fun scoreCyrillicText(text: String): Int {
         var score = 0
-        for (ch in text) {
+        for (i in 0 until text.length) {
+            val ch = text[i]
             when {
                 ch in '\u0410'..'\u044F' || ch == 'Ё' || ch == 'ё' -> score += 2
-                ch.isLetterOrDigit() || ch == ' ' || ch == '-' || ch == '.' || ch == '(' || ch == ')' -> score += 0
+                ch.isLetterOrDigit() || ch == ' ' || ch == '-' || ch == '.' || ch == '(' || ch == ')' -> {}
                 ch == '\uFFFD' -> score -= 5
                 ch in '\u0400'..'\u040F' || ch in '\u0450'..'\u04FF' -> score -= 1
             }
@@ -69,61 +100,105 @@ object Cp1251TagDecoder {
     }
 
     /**
-     * Reads ID3v2.3/v2.4 frames (and falls back to ReplayGain TXXX frames) directly from a Content Uri.
+     * Reads ID3v2.3/v2.4 frames (and ReplayGain TXXX frames) directly from a Content Uri.
      */
     fun readId3v2FromUri(context: Context, uri: Uri): ParsedId3Tags {
         return try {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                readId3v2FromStream(stream)
+            context.contentResolver.openInputStream(uri)?.use { raw ->
+                readId3v2FromStream(if (raw is BufferedInputStream) raw else BufferedInputStream(raw, 8192))
             } ?: ParsedId3Tags()
         } catch (_: Exception) {
             ParsedId3Tags()
         }
     }
 
+    /**
+     * Streaming frame-by-frame ID3v2 parser:
+     * Skips APIC album art and irrelevant frames directly on the stream without buffering them into RAM.
+     */
     fun readId3v2FromStream(stream: InputStream): ParsedId3Tags {
         val header = ByteArray(10)
-        if (readFully(stream, header) < 10) return ParsedId3Tags()
+        if (readFully(stream, header, 10) < 10) return ParsedId3Tags()
         if (header[0] != 'I'.code.toByte() || header[1] != 'D'.code.toByte() || header[2] != '3'.code.toByte()) {
             return ParsedId3Tags()
         }
         val majorVersion = header[3].toInt() and 0xFF
-        val tagSize = synchsafeToInt(header, 6).coerceAtMost(512 * 1024) // cap at 512 KB for speed
-        if (tagSize <= 0) return ParsedId3Tags()
+        val flags = header[5].toInt() and 0xFF
+        val rawTagSize = synchsafeToInt(header, 6)
+        if (rawTagSize <= 0) return ParsedId3Tags()
+        val tagLimit = rawTagSize.coerceAtMost(MAX_HEADER_SCAN_BYTES)
 
-        val tagBytes = ByteArray(tagSize)
-        val actuallyRead = readFully(stream, tagBytes)
-        if (actuallyRead < 10) return ParsedId3Tags()
+        val frameHeader = ByteArray(10)
+        var scratch = ByteArray(512)
+        var consumed = 0
+
+        // Skip ID3v2 extended header if present (bit 6)
+        if ((flags and 0x40) != 0) {
+            if (readFully(stream, frameHeader, 4) < 4) return ParsedId3Tags()
+            val extSize = if (majorVersion >= 4) synchsafeToInt(frameHeader, 0) else bigEndianToInt(frameHeader, 0)
+            val skipExt = (extSize - if (majorVersion >= 4) 4 else 0).coerceAtLeast(0)
+            if (consumed + 4 + skipExt > tagLimit) return ParsedId3Tags()
+            if (!skipFully(stream, skipExt.toLong())) return ParsedId3Tags()
+            consumed += 4 + skipExt
+        }
 
         var title: String? = null
         var artist: String? = null
         var album: String? = null
         var rgDb: Float? = null
+        var metadataBytesRead = 0
 
-        var offset = 0
-        while (offset + 10 <= actuallyRead) {
-            val frameId = String(tagBytes, offset, 4, iso88591)
-            if (frameId.all { it == '\u0000' }) break
-            val frameSize = if (majorVersion >= 4) {
-                synchsafeToInt(tagBytes, offset + 4)
-            } else {
-                bigEndianToInt(tagBytes, offset + 4)
+        while (consumed + 10 <= tagLimit) {
+            if (readFully(stream, frameHeader, 10) < 10) break
+            consumed += 10
+
+            // Padding zero bytes mark end of ID3 frames
+            if (frameHeader[0] == 0.toByte() && frameHeader[1] == 0.toByte() &&
+                frameHeader[2] == 0.toByte() && frameHeader[3] == 0.toByte()
+            ) {
+                break
             }
-            if (frameSize <= 0 || offset + 10 + frameSize > actuallyRead) break
 
-            val payloadStart = offset + 10
-            when (frameId) {
-                "TIT2" -> title = decodeTextFrame(tagBytes, payloadStart, frameSize)
-                "TPE1" -> artist = decodeTextFrame(tagBytes, payloadStart, frameSize)
-                "TALB" -> album = decodeTextFrame(tagBytes, payloadStart, frameSize)
-                "TXXX" -> {
-                    val text = decodeTextFrame(tagBytes, payloadStart, frameSize)
-                    if (text != null && text.contains("replaygain_track_gain", ignoreCase = true)) {
-                        rgDb = parseReplayGainDb(text)
+            val frameSize = if (majorVersion >= 4) {
+                synchsafeToInt(frameHeader, 4)
+            } else {
+                bigEndianToInt(frameHeader, 4)
+            }
+            if (frameSize <= 0 || consumed + frameSize > rawTagSize) break
+
+            val frameIdInt = bigEndianToInt(frameHeader, 0)
+            val isCore = frameIdInt == ID_TIT2 || frameIdInt == ID_TPE1 || frameIdInt == ID_TALB
+            val isTxxx = frameIdInt == ID_TXXX && rgDb == null
+
+            if ((isCore && frameSize <= MAX_TEXT_FRAME_BYTES) || (isTxxx && frameSize <= MAX_TXXX_FRAME_BYTES)) {
+                if (scratch.size < frameSize) scratch = ByteArray(frameSize)
+                if (readFully(stream, scratch, frameSize) < frameSize) break
+                consumed += frameSize
+                metadataBytesRead += frameSize
+
+                when (frameIdInt) {
+                    ID_TIT2 -> title = decodeTextFrame(scratch, 0, frameSize)
+                    ID_TPE1 -> artist = decodeTextFrame(scratch, 0, frameSize)
+                    ID_TALB -> album = decodeTextFrame(scratch, 0, frameSize)
+                    ID_TXXX -> {
+                        val text = decodeTextFrame(scratch, 0, frameSize)
+                        if (text != null && text.contains("replaygain_track_gain", ignoreCase = true)) {
+                            rgDb = parseReplayGainDb(text)
+                        }
                     }
                 }
+            } else {
+                // Skip APIC album art, PRIV, GEOB, COMM, etc. without allocating memory!
+                if (!skipFully(stream, frameSize.toLong())) break
+                consumed += frameSize
             }
-            offset += 10 + frameSize
+
+            // Early exit once all requested tags (including ReplayGain) are collected,
+            // or once core tags are found and substantial non-art metadata has been scanned.
+            val hasCore = title != null && artist != null && album != null
+            if (hasCore && (rgDb != null || metadataBytesRead >= EARLY_STOP_AFTER_CORE_BYTES)) {
+                break
+            }
         }
         return ParsedId3Tags(title, artist, album, rgDb)
     }
@@ -137,11 +212,16 @@ object Cp1251TagDecoder {
             return ParsedId3Tags()
         }
         fun field(start: Int, len: Int): String? {
-            val raw = bytes128.copyOfRange(start, start + len)
-            val end = raw.indexOf(0.toByte()).let { if (it < 0) raw.size else it }
-            if (end <= 0) return null
-            val asCp = String(raw, 0, end, cp1251).trim()
-            val asLatin = String(raw, 0, end, iso88591).trim()
+            var end = start
+            val limit = start + len
+            while (end < limit && bytes128[end] != 0.toByte()) end++
+            val actualLen = end - start
+            if (actualLen <= 0) return null
+            if (isPureAscii(bytes128, start, actualLen)) {
+                return String(bytes128, start, actualLen, iso88591).trim().ifBlank { null }
+            }
+            val asCp = String(bytes128, start, actualLen, cp1251).trim()
+            val asLatin = String(bytes128, start, actualLen, iso88591).trim()
             return if (scoreCyrillicText(asCp) >= 2) asCp else fixMojibake(asLatin).ifBlank { null }
         }
         return ParsedId3Tags(
@@ -158,51 +238,73 @@ object Cp1251TagDecoder {
         val contentLen = length - 1
         val raw = when (encoding) {
             0x00 -> {
-                // ISO-8859-1 — frequently holds CP1251 bytes in old Russian MP3s!
-                val asCp1251 = String(data, contentStart, contentLen, cp1251).trim('\u0000', ' ')
-                val asUtf8 = runCatching { String(data, contentStart, contentLen, utf8).trim('\u0000', ' ') }.getOrDefault("")
-                val asLatin = String(data, contentStart, contentLen, iso88591).trim('\u0000', ' ')
-                when {
-                    scoreCyrillicText(asUtf8) > scoreCyrillicText(asCp1251) && scoreCyrillicText(asUtf8) >= 2 -> asUtf8
-                    scoreCyrillicText(asCp1251) >= 2 -> asCp1251
-                    else -> fixMojibake(asLatin)
+                // Fast-path: pure ASCII skips CP1251/UTF-8 decoding & scoring entirely
+                if (isPureAscii(data, contentStart, contentLen)) {
+                    String(data, contentStart, contentLen, iso88591).trim('\u0000', ' ')
+                } else {
+                    // ISO-8859-1 — frequently holds CP1251 bytes in old Russian MP3s!
+                    val asCp1251 = String(data, contentStart, contentLen, cp1251).trim('\u0000', ' ')
+                    val cpScore = scoreCyrillicText(asCp1251)
+                    val asUtf8 = runCatching { String(data, contentStart, contentLen, utf8).trim('\u0000', ' ') }.getOrDefault("")
+                    val utfScore = scoreCyrillicText(asUtf8)
+                    when {
+                        utfScore > cpScore && utfScore >= 2 -> asUtf8
+                        cpScore >= 2 -> asCp1251
+                        else -> fixMojibake(String(data, contentStart, contentLen, iso88591).trim('\u0000', ' '))
+                    }
                 }
             }
-            0x01 -> {
-                // UTF-16 with BOM
-                runCatching {
-                    String(data, contentStart, contentLen, Charsets.UTF_16).trim('\u0000', ' ')
-                }.getOrDefault("")
-            }
-            0x02 -> {
-                runCatching {
-                    String(data, contentStart, contentLen, Charsets.UTF_16BE).trim('\u0000', ' ')
-                }.getOrDefault("")
-            }
-            0x03 -> {
-                runCatching {
-                    String(data, contentStart, contentLen, utf8).trim('\u0000', ' ')
-                }.getOrDefault("")
-            }
+            0x01 -> runCatching {
+                String(data, contentStart, contentLen, Charsets.UTF_16).trim('\u0000', ' ')
+            }.getOrDefault("")
+            0x02 -> runCatching {
+                String(data, contentStart, contentLen, Charsets.UTF_16BE).trim('\u0000', ' ')
+            }.getOrDefault("")
+            0x03 -> runCatching {
+                String(data, contentStart, contentLen, utf8).trim('\u0000', ' ')
+            }.getOrDefault("")
             else -> fixMojibake(String(data, contentStart, contentLen, iso88591))
         }
         return raw.ifBlank { null }
     }
 
+    private fun isPureAscii(data: ByteArray, start: Int, len: Int): Boolean {
+        val end = start + len
+        for (i in start until end) {
+            if ((data[i].toInt() and 0x80) != 0) return false
+        }
+        return true
+    }
+
     private fun parseReplayGainDb(text: String): Float? {
-        val regex = Regex("""([+-]?\d+(?:\.\d+)?)\s*dB""", RegexOption.IGNORE_CASE)
-        val match = regex.find(text) ?: return null
+        val match = REPLAY_GAIN_REGEX.find(text) ?: return null
         return match.groupValues[1].toFloatOrNull()?.coerceIn(-18f, 18f)
     }
 
-    private fun readFully(stream: InputStream, buffer: ByteArray): Int {
+    private fun readFully(stream: InputStream, buffer: ByteArray, count: Int): Int {
         var total = 0
-        while (total < buffer.size) {
-            val read = stream.read(buffer, total, buffer.size - total)
+        while (total < count) {
+            val read = stream.read(buffer, total, count - total)
             if (read <= 0) break
             total += read
         }
         return total
+    }
+
+    private fun skipFully(stream: InputStream, bytesToSkip: Long): Boolean {
+        var remaining = bytesToSkip
+        val discard = ByteArray(1024)
+        while (remaining > 0L) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val read = stream.read(discard, 0, remaining.coerceAtMost(discard.size.toLong()).toInt())
+                if (read <= 0) return false
+                remaining -= read.toLong()
+            }
+        }
+        return true
     }
 
     private fun synchsafeToInt(bytes: ByteArray, offset: Int): Int {
@@ -229,7 +331,7 @@ object Cp1251TagDecoder {
     fun inferFormat(fileName: String, mimeType: String?): String {
         val ext = fileName.substringAfterLast('.', "").uppercase()
         return when {
-            ext in listOf("FLAC", "WAV", "OGG", "OPUS", "MP3", "M4A", "AAC") -> ext
+            ext in KNOWN_FORMATS -> ext
             mimeType?.contains("flac", true) == true -> "FLAC"
             mimeType?.contains("wav", true) == true -> "WAV"
             mimeType?.contains("ogg", true) == true -> "OGG"

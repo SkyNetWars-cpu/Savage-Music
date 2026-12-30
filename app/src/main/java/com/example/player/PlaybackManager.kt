@@ -2,11 +2,14 @@ package com.example.player
 
 import android.content.ComponentName
 import android.content.Context
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -18,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +40,7 @@ data class PlaybackUiState(
     val repeatMode: RepeatModeState = RepeatModeState.OFF,
     val shuffleEnabled: Boolean = false,
     val isConnected: Boolean = false,
+    val playbackError: String? = null,
 )
 
 class PlaybackManager(
@@ -65,12 +70,16 @@ class PlaybackManager(
             {
                 runCatching { future.get() }.onSuccess { mc ->
                     controller = mc
+                    mc.volume = 1.0f
                     mc.repeatMode = repeatToMedia3(initialRepeat)
                     mc.shuffleModeEnabled = initialShuffle
                     mc.addListener(playerListener)
                     _state.update { it.copy(isConnected = true) }
                     syncStateFromController()
-                    startPolling()
+                    if (mc.isPlaying) startPolling()
+                }.onFailure { err ->
+                    Log.e("SavageAudio", "MediaController connection failed", err)
+                    _state.update { it.copy(playbackError = "Не удалось подключиться к аудиосервису") }
                 }
             },
             ContextCompat.getMainExecutor(context),
@@ -79,10 +88,24 @@ class PlaybackManager(
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            _state.update { it.copy(isPlaying = isPlaying) }
-            if (!isPlaying) {
+            _state.update { it.copy(isPlaying = isPlaying, playbackError = if (isPlaying) null else it.playbackError) }
+            if (isPlaying) {
+                controller?.volume = 1.0f
+                startPolling()
+            } else {
+                stopPolling()
                 AudioTelemetryBus.publishSilence()
                 persistNow()
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            Log.e("SavageAudio", "Player error: ${error.errorCodeName}", error)
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    playbackError = "Ошибка звука: ${error.errorCodeName}",
+                )
             }
         }
 
@@ -103,29 +126,45 @@ class PlaybackManager(
         }
     }
 
+    fun clearError() {
+        _state.update { it.copy(playbackError = null) }
+    }
+
+    private fun checkDeviceMediaVolume() {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val vol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        if (vol == 0) {
+            _state.update { it.copy(playbackError = "Громкость мультимедиа на нуле — прибавьте звук устройства") }
+        }
+    }
+
     private fun startPolling() {
-        pollJob?.cancel()
+        if (pollJob?.isActive == true) return
         pollJob = scope.launch {
             while (isActive) {
-                val mc = controller
-                if (mc != null && mc.isPlaying) {
-                    val pos = mc.currentPosition.coerceAtLeast(0L)
-                    val dur = mc.duration.coerceAtLeast(0L)
-                    _state.update {
-                        it.copy(
-                            positionMs = pos,
-                            durationMs = if (dur > 0L) dur else (it.currentTrack?.durationMs ?: 0L),
-                        )
-                    }
-                    val now = System.currentTimeMillis()
-                    if (now - lastPersistAt > 5000L) {
-                        lastPersistAt = now
-                        persistNow()
-                    }
+                val mc = controller ?: break
+                if (!mc.isPlaying) break
+                val pos = mc.currentPosition.coerceAtLeast(0L)
+                val dur = mc.duration.coerceAtLeast(0L)
+                _state.update {
+                    it.copy(
+                        positionMs = pos,
+                        durationMs = if (dur > 0L) dur else (it.currentTrack?.durationMs ?: 0L),
+                    )
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastPersistAt > 5000L) {
+                    lastPersistAt = now
+                    persistNow()
                 }
                 delay(500L)
             }
         }
+    }
+
+    private fun stopPolling() {
+        pollJob?.cancel()
+        pollJob = null
     }
 
     private fun persistNow() {
@@ -173,7 +212,9 @@ class PlaybackManager(
             )
         }
         onTrackChanged(tracks[safeIdx])
+        if (autoPlay) checkDeviceMediaVolume()
         if (mc != null) {
+            mc.volume = 1.0f
             mc.setMediaItems(items, safeIdx, startPositionMs.coerceAtLeast(0L))
             mc.prepare()
             mc.playWhenReady = autoPlay
@@ -183,6 +224,7 @@ class PlaybackManager(
                 repeat(15) {
                     delay(120L)
                     controller?.let { ready ->
+                        ready.volume = 1.0f
                         ready.setMediaItems(items, safeIdx, startPositionMs.coerceAtLeast(0L))
                         ready.prepare()
                         ready.playWhenReady = autoPlay
@@ -198,6 +240,8 @@ class PlaybackManager(
         if (mc.isPlaying) {
             mc.pause()
         } else {
+            checkDeviceMediaVolume()
+            mc.volume = 1.0f
             if (mc.mediaItemCount == 0 && _state.value.queue.isNotEmpty()) {
                 playQueue(_state.value.queue, _state.value.currentIndex.coerceAtLeast(0), _state.value.positionMs, true)
             } else {
@@ -247,11 +291,12 @@ class PlaybackManager(
 
     fun release() {
         persistNow()
-        pollJob?.cancel()
+        stopPolling()
         controller?.removeListener(playerListener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         controller = null
+        scope.cancel()
     }
 
     private fun repeatToMedia3(mode: RepeatModeState): Int = when (mode) {

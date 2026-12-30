@@ -19,11 +19,14 @@ import com.example.player.PlaybackManager
 import com.example.player.PlaybackUiState
 import com.example.ui.components.extractCoverPalette
 import com.example.ui.theme.CoverPalette
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -67,15 +70,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val favoriteIds: StateFlow<Set<String>> = repository.favoriteIds
-        .combine(MutableStateFlow(Unit)) { list, _ -> list.toSet() }
+        .map { it.toSet() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
+    private var lastPaletteArtKey: String? = null
+    private var dspSaveJob: Job? = null
+    private var paletteJob: Job? = null
 
     private val playbackManager = PlaybackManager(
         context = application,
         onTrackChanged = { track ->
             dspProcessor.updateTrackReplayGain(track?.replayGainDb ?: 0f)
-            viewModelScope.launch {
-                _coverPalette.value = extractCoverPalette(app, track)
+            val artKey = track?.bundledArtRes?.toString() ?: track?.artworkUri
+            if (artKey != lastPaletteArtKey) {
+                lastPaletteArtKey = artKey
+                paletteJob?.cancel()
+                paletteJob = viewModelScope.launch {
+                    _coverPalette.value = extractCoverPalette(app, track)
+                }
             }
         },
         onPersistPosition = { trackId, posMs ->
@@ -102,9 +114,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             demoTracks = DemoTrackGenerator.getOrCreateDemoTracks(app)
             refreshLibrary(hasPermission = false, initialSnapshot = snapshot)
 
-            prefsStore.prefsFlow.collect { updated ->
-                _prefs.value = updated
-            }
+            // Ignore high-frequency lastPositionMs / dspJson churn from DataStore so the root UI
+            // does not recompose every 5 seconds during background playback.
+            prefsStore.prefsFlow
+                .distinctUntilChanged { old, new ->
+                    old.dynamicIslandEnabled == new.dynamicIslandEnabled &&
+                        old.visualizerType == new.visualizerType &&
+                        old.fixCp1251Tags == new.fixCp1251Tags &&
+                        old.resumePlaybackOnStart == new.resumePlaybackOnStart &&
+                        old.showDemoTracksWhenEmpty == new.showDemoTracksWhenEmpty &&
+                        old.repeatMode == new.repeatMode &&
+                        old.shuffleEnabled == new.shuffleEnabled
+                }
+                .collect { updated ->
+                    _prefs.value = updated
+                }
         }
     }
 
@@ -187,6 +211,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _libraryState.update { it.copy(statusMessage = null) }
     }
 
+    fun clearPlaybackError() = playbackManager.clearError()
+
     fun setLibraryTab(tab: LibraryTab) {
         _libraryState.update {
             it.copy(
@@ -246,8 +272,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateDsp(transform: (DspSettings) -> DspSettings) {
         val updated = transform(_dspSettings.value)
         _dspSettings.value = updated
+        // Real-time DSP audio updates immediately (lock-free volatile write)
         dspProcessor.updateSettings(updated)
-        viewModelScope.launch { prefsStore.saveDspSettings(updated) }
+        // Disk serialization to DataStore is debounced so slider drags cause zero I/O or GC stalls
+        dspSaveJob?.cancel()
+        dspSaveJob = viewModelScope.launch {
+            delay(250L)
+            prefsStore.saveDspSettings(updated)
+        }
     }
 
     fun applyEqPreset(presetId: String) {
@@ -323,6 +355,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        dspSaveJob?.cancel()
+        paletteJob?.cancel()
         playbackManager.release()
         super.onCleared()
     }

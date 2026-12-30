@@ -624,8 +624,10 @@ fun StudioScreen(
     // AutoEq Headphone Picker Bottom Sheet
     if (showAutoEqSheet) {
         var search by remember { mutableStateOf("") }
-        val filtered = AutoEqDatabase.PROFILES.filter {
-            search.isBlank() || it.displayName.contains(search, ignoreCase = true) || it.formFactor.contains(search, ignoreCase = true)
+        val filtered = remember(search) {
+            AutoEqDatabase.PROFILES.filter {
+                search.isBlank() || it.displayName.contains(search, ignoreCase = true) || it.formFactor.contains(search, ignoreCase = true)
+            }
         }
         ModalBottomSheet(
             onDismissRequest = { showAutoEqSheet = false },

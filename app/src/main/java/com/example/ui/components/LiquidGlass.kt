@@ -134,7 +134,8 @@ fun LivingCoverBackground(
     val secondary by animateColorAsState(palette.secondary, tween(1100), label = "bg_s")
     val darkWash by animateColorAsState(palette.darkWash, tween(900), label = "bg_d")
 
-    val phase = if (isPlaying) {
+    val isStarted = rememberIsLifecycleStarted()
+    val phase = if (isPlaying && isStarted) {
         val transition = rememberInfiniteTransition(label = "living_bg")
         val animated by transition.animateFloat(
             initialValue = 0f,

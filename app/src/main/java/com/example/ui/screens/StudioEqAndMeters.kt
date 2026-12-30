@@ -25,6 +25,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,6 +65,9 @@ fun StudioLiveAnalyzerCard(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalCoverPalette.current
+    val inPath = remember { Path() }
+    val outPath = remember { Path() }
+    val outFill = remember { Path() }
     LiquidGlassCard(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
@@ -81,7 +85,7 @@ fun StudioLiveAnalyzerCard(
                     color = TextSecondary,
                 )
                 Text(
-                    text = "${telemetry.sampleRateHz / 1000f} kHz • 32-bit float",
+                    text = "${telemetry.mutableSampleRateHz / 1000f} kHz • 32-bit float",
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.primary,
                 )
@@ -110,10 +114,9 @@ fun StudioLiveAnalyzerCard(
                     )
                 }
 
-                // Dry input dashed curve (subtle muted gray)
-                val inPath = Path()
-                val outPath = Path()
-                val outFill = Path()
+                inPath.reset()
+                outPath.reset()
+                outFill.reset()
                 for (i in 0 until n) {
                     val x = size.width * i / (n - 1).toFloat()
                     val yIn = size.height * (1f - specIn[i].coerceIn(0f, 1f) * 0.9f)
@@ -155,23 +158,23 @@ fun StudioLiveAnalyzerCard(
             ) {
                 MetricReadout(
                     label = "ПИК",
-                    value = "%.1f dB".format(telemetry.peakDbMax),
-                    color = if (telemetry.peakDbMax > -0.5f) ClipRed else TextPrimary,
+                    value = "%.1f dB".format(telemetry.mutablePeakDbMax),
+                    color = if (telemetry.mutablePeakDbMax > -0.5f) ClipRed else TextPrimary,
                 )
                 MetricReadout(
                     label = "RMS L/R",
-                    value = "%.0f / %.0f".format(telemetry.rmsDbL, telemetry.rmsDbR),
+                    value = "%.0f / %.0f".format(telemetry.mutableRmsDbL, telemetry.mutableRmsDbR),
                     color = TextSecondary,
                 )
                 MetricReadout(
                     label = "КОРР.",
-                    value = "%+.2f".format(telemetry.correlation),
-                    color = if (telemetry.correlation >= 0f) SignalGreen else WarmAmber,
+                    value = "%+.2f".format(telemetry.mutableCorrelation),
+                    color = if (telemetry.mutableCorrelation >= 0f) SignalGreen else WarmAmber,
                 )
                 MetricReadout(
                     label = "ЛИМИТ GR",
-                    value = "%.1f dB".format(telemetry.gainReductionDb),
-                    color = if (telemetry.gainReductionDb < -0.5f) WarmAmber else TextMuted,
+                    value = "%.1f dB".format(telemetry.mutableGainReductionDb),
+                    color = if (telemetry.mutableGainReductionDb < -0.5f) WarmAmber else TextMuted,
                 )
             }
         }
@@ -331,6 +334,8 @@ fun EqCurvePreview(
     activeColor: Color,
     modifier: Modifier = Modifier,
 ) {
+    val curve = remember { Path() }
+    val fill = remember { Path() }
     Canvas(modifier = modifier) {
         val midY = size.height / 2f
         drawLine(Color.White.copy(alpha = 0.12f), Offset(0f, midY), Offset(size.width, midY), 1f)
@@ -342,11 +347,11 @@ fun EqCurvePreview(
             Offset(x, y)
         }
 
-        val curve = Path().apply { moveTo(0f, pts.first().y) }
-        val fill = Path().apply {
-            moveTo(0f, midY)
-            lineTo(0f, pts.first().y)
-        }
+        curve.reset()
+        fill.reset()
+        curve.moveTo(0f, pts.first().y)
+        fill.moveTo(0f, midY)
+        fill.lineTo(0f, pts.first().y)
         for (i in 0 until pts.lastIndex) {
             val p0 = pts[i]
             val p1 = pts[i + 1]

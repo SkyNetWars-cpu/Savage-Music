@@ -10,22 +10,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,10 +33,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.model.VisualizerType
 import com.example.dsp.AudioTelemetryBus
 import com.example.dsp.AudioTelemetrySnapshot
@@ -49,27 +51,69 @@ import com.example.ui.theme.SignalGreen
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarmAmber
+import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Provides a lightweight ~30 fps snapshot of live audio telemetry ONLY when playing.
- * Stops polling completely when paused to eliminate idle CPU/GPU drain.
+ * Tracks whether the host Lifecycle is currently at least STARTED (visible on screen).
+ * Used to halt FFT telemetry, visualizers, and infinite ambient animations in background.
+ */
+@Composable
+fun rememberIsLifecycleStarted(): Boolean {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, _ ->
+            isStarted = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    return isStarted
+}
+
+/**
+ * Provides a ~30 fps snapshot of live audio telemetry ONLY when playing AND visible on screen.
+ * Registers a consumer token with AudioTelemetryBus so the background FFT worker parks completely
+ * with zero CPU usage when paused or when the app is minimized.
  */
 @Composable
 fun rememberAudioTelemetry(isPlaying: Boolean): AudioTelemetrySnapshot {
+    val isStarted = rememberIsLifecycleStarted()
+    val active = isPlaying && isStarted
     var snapshot by remember { mutableStateOf(AudioTelemetryBus.latest.get()) }
+    var lastSeq by remember { mutableStateOf(-1L) }
 
-    LaunchedEffect(isPlaying) {
-        if (!isPlaying) {
+    DisposableEffect(active) {
+        if (active) {
+            AudioTelemetryBus.acquireConsumer()
+        }
+        onDispose {
+            if (active) {
+                AudioTelemetryBus.releaseConsumer()
+            }
+        }
+    }
+
+    LaunchedEffect(active) {
+        if (!active) {
             snapshot = AudioTelemetryBus.latest.get()
+            lastSeq = snapshot.mutableSequenceId
             return@LaunchedEffect
         }
         while (true) {
-            snapshot = AudioTelemetryBus.latest.get()
-            kotlinx.coroutines.delay(33L)
+            val latest = AudioTelemetryBus.latest.get()
+            val seq = latest.mutableSequenceId
+            if (seq != lastSeq) {
+                lastSeq = seq
+                snapshot = latest
+            }
+            delay(33L)
         }
     }
     return snapshot
@@ -149,49 +193,64 @@ private fun MirrorSpectrumCanvas(
 ) {
     val spec = snap.spectrumOut
     val peaks = remember { FloatArray(spec.size) }
+    val count = 36.coerceAtMost(spec.size)
+    // Precompute bar gradient colors once per palette change
+    val barColors = remember(primary, secondary, tertiary, count) {
+        Array(count) { i ->
+            val frac = i.toFloat() / (count - 1).coerceAtLeast(1)
+            if (frac < 0.5f) lerp(primary, secondary, frac * 2f)
+            else lerp(secondary, tertiary, (frac - 0.5f) * 2f)
+        }
+    }
+
     Canvas(modifier = modifier.fillMaxSize()) {
-        val count = 36.coerceAtMost(spec.size)
         val gap = 4.dp.toPx()
         val barW = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)
         val midY = size.height * 0.5f
+        val maxH = size.height * 0.44f
+        val capH = 2.dp.toPx()
+        val capOffset = 4.dp.toPx()
+        val radius = CornerRadius(barW * 0.5f, barW * 0.5f)
+        val capRadius = CornerRadius(2f, 2f)
+        val capColor = Color.White.copy(alpha = 0.72f)
 
         for (i in 0 until count) {
             val idx = (i * spec.size / count).coerceIn(0, spec.lastIndex)
             val v = spec[idx].coerceIn(0.03f, 1f)
             if (v > peaks[idx]) peaks[idx] = v else peaks[idx] = (peaks[idx] * 0.96f).coerceAtLeast(v)
-            val h = v * (size.height * 0.44f)
+            val h = v * maxH
             val x = i * (barW + gap)
-            val frac = i.toFloat() / (count - 1).coerceAtLeast(1)
-            val barColor = if (frac < 0.5f) {
-                androidx.compose.ui.graphics.lerp(primary, secondary, frac * 2f)
-            } else {
-                androidx.compose.ui.graphics.lerp(secondary, tertiary, (frac - 0.5f) * 2f)
-            }
+            val barColor = barColors[i]
 
-            // Top mirrored bar
             drawRoundRect(
                 color = barColor.copy(alpha = 0.92f),
                 topLeft = Offset(x, midY - h),
                 size = Size(barW, h),
-                cornerRadius = CornerRadius(barW * 0.5f, barW * 0.5f),
+                cornerRadius = radius,
             )
-            // Bottom mirrored reflection
             drawRoundRect(
                 color = barColor.copy(alpha = 0.36f),
                 topLeft = Offset(x, midY + 2f),
                 size = Size(barW, h * 0.85f),
-                cornerRadius = CornerRadius(barW * 0.5f, barW * 0.5f),
+                cornerRadius = radius,
             )
-            // Peak cap
-            val py = midY - peaks[idx] * (size.height * 0.44f) - 4.dp.toPx()
+            val py = midY - peaks[idx] * maxH - capOffset
             drawRoundRect(
-                color = Color.White.copy(alpha = 0.72f),
+                color = capColor,
                 topLeft = Offset(x, py.coerceAtLeast(2f)),
-                size = Size(barW, 2.dp.toPx()),
-                cornerRadius = CornerRadius(2f, 2f),
+                size = Size(barW, capH),
+                cornerRadius = capRadius,
             )
         }
     }
+}
+
+private const val RING_BARS = 64
+private val RING_COS = FloatArray(RING_BARS) { i ->
+    cos((i.toDouble() / RING_BARS) * 2.0 * PI - PI / 2.0).toFloat()
+}
+private val RING_SIN = FloatArray(RING_BARS) { i ->
+    sin((i.toDouble() / RING_BARS) * 2.0 * PI - PI / 2.0).toFloat()
 }
 
 @Composable
@@ -202,39 +261,48 @@ fun CoverRingCanvas(
     modifier: Modifier = Modifier,
 ) {
     val spec = snap.spectrumOut
+    val ringColors = remember(primary, secondary) {
+        val half = RING_BARS / 2
+        Array(RING_BARS) { i ->
+            val symIdx = if (i < half) i else (RING_BARS - 1 - i)
+            lerp(primary, secondary, symIdx.toFloat() / half).copy(alpha = 0.85f)
+        }
+    }
+
     Canvas(modifier = modifier.fillMaxSize()) {
         val cx = size.width / 2f
         val cy = size.height / 2f
-        val baseR = minOf(size.width, size.height) * 0.40f
-        val bars = 64
+        val minDim = minOf(size.width, size.height)
+        val baseR = minDim * 0.40f
+        val half = RING_BARS / 2
+        val strokeW = 3.dp.toPx()
 
-        // Outer soft bass glow
         val bassEnergy = ((spec.getOrElse(1) { 0f } + spec.getOrElse(2) { 0f }) * 0.5f).coerceIn(0f, 1f)
+        val glowR = baseR * (1.28f + bassEnergy * 0.14f)
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(primary.copy(alpha = 0.28f + bassEnergy * 0.22f), Color.Transparent),
                 center = Offset(cx, cy),
-                radius = baseR * (1.28f + bassEnergy * 0.14f),
+                radius = glowR,
             ),
-            radius = baseR * (1.28f + bassEnergy * 0.14f),
+            radius = glowR,
             center = Offset(cx, cy),
         )
 
-        for (i in 0 until bars) {
-            val symIdx = if (i < bars / 2) i else (bars - 1 - i)
-            val sIdx = (symIdx * spec.size / (bars / 2)).coerceIn(0, spec.lastIndex)
+        val innerR = baseR * 0.99f
+        val ampScale = minDim * 0.11f
+        for (i in 0 until RING_BARS) {
+            val symIdx = if (i < half) i else (RING_BARS - 1 - i)
+            val sIdx = (symIdx * spec.size / half).coerceIn(0, spec.lastIndex)
             val v = spec[sIdx].coerceIn(0.04f, 1f)
-            val angle = (i.toDouble() / bars) * 2.0 * PI - PI / 2.0
-            val innerR = baseR * 0.99f
-            val outerR = baseR + v * (minOf(size.width, size.height) * 0.11f)
-            val start = Offset(cx + cos(angle).toFloat() * innerR, cy + sin(angle).toFloat() * innerR)
-            val end = Offset(cx + cos(angle).toFloat() * outerR, cy + sin(angle).toFloat() * outerR)
-            val color = androidx.compose.ui.graphics.lerp(primary, secondary, symIdx.toFloat() / (bars / 2))
+            val c = RING_COS[i]
+            val s = RING_SIN[i]
+            val outerR = baseR + v * ampScale
             drawLine(
-                color = color.copy(alpha = 0.85f),
-                start = start,
-                end = end,
-                strokeWidth = 3.dp.toPx(),
+                color = ringColors[i],
+                start = Offset(cx + c * innerR, cy + s * innerR),
+                end = Offset(cx + c * outerR, cy + s * outerR),
+                strokeWidth = strokeW,
                 cap = StrokeCap.Round,
             )
         }
@@ -250,13 +318,15 @@ private fun WaveformCanvas(
 ) {
     val waveL = snap.waveformL
     val waveR = snap.waveformR
+    val pathL = remember { Path() }
+    val pathR = remember { Path() }
+
     Canvas(modifier = modifier.fillMaxSize()) {
         val midY = size.height * 0.5f
         val amp = size.height * 0.42f
         val n = waveL.size
         if (n < 2) return@Canvas
 
-        // Reference zero axis
         drawLine(
             color = Color.White.copy(alpha = 0.10f),
             start = Offset(0f, midY),
@@ -264,10 +334,11 @@ private fun WaveformCanvas(
             strokeWidth = 1.dp.toPx(),
         )
 
-        val pathL = Path()
-        val pathR = Path()
+        pathL.reset()
+        pathR.reset()
+        val invN = 1f / (n - 1).toFloat()
         for (i in 0 until n) {
-            val x = size.width * i / (n - 1).toFloat()
+            val x = size.width * i * invN
             val yL = midY - waveL[i] * amp
             val yR = midY - waveR[i] * amp
             if (i == 0) {
@@ -291,35 +362,40 @@ private fun WaterfallCanvas(
     tertiary: Color,
     modifier: Modifier = Modifier,
 ) {
-    val totalRows = 22
-    val ring = remember { Array(totalRows) { FloatArray(AudioTelemetryBus.SPECTRUM_BINS) } }
-    val state = remember { IntArray(2) } // [headIdx, lastTsHash]
-    val tsHash = snap.timestampMs.toInt()
-    if (tsHash != state[1] && snap.timestampMs > 0L) {
-        state[1] = tsHash
-        state[0] = (state[0] - 1 + totalRows) % totalRows
-        snap.spectrumOut.copyInto(ring[state[0]])
-    }
+    val quality = rememberGraphicsQualityProfile()
+    val totalRows = quality.waterfallRows
+    val cols = quality.waterfallCols
+    val ring = remember(totalRows) { Array(totalRows) { FloatArray(AudioTelemetryBus.SPECTRUM_BINS) } }
+    val headAndSeq = remember(totalRows) { LongArray(2) { -1L } } // [headIdx, lastSeq]
 
     Canvas(modifier = modifier.fillMaxSize().clip(RoundedCornerShape(14.dp))) {
-        val cols = 28
+        val seq = snap.mutableSequenceId
+        if (seq != headAndSeq[1] && seq > 0L) {
+            headAndSeq[1] = seq
+            val nextHead = if (headAndSeq[0] <= 0L) (totalRows - 1L) else (headAndSeq[0] - 1L)
+            headAndSeq[0] = nextHead
+            snap.spectrumOut.copyInto(ring[nextHead.toInt()])
+        }
+        val head = headAndSeq[0].coerceAtLeast(0L).toInt()
         val cellW = size.width / cols
         val cellH = size.height / totalRows
 
         for (r in 0 until totalRows) {
-            val row = ring[(state[0] + r) % totalRows]
+            val row = ring[(head + r) % totalRows]
             val fade = 1f - (r.toFloat() / totalRows) * 0.65f
+            val y = r * cellH
             for (c in 0 until cols) {
                 val idx = (c * row.size / cols).coerceIn(0, row.lastIndex)
                 val v = row[idx].coerceIn(0f, 1f)
+                if (v < 0.03f) continue // Skip near-invisible cells
                 val color = when {
                     v < 0.35f -> secondary.copy(alpha = v * 1.4f * fade)
-                    v < 0.72f -> androidx.compose.ui.graphics.lerp(secondary, primary, (v - 0.35f) / 0.37f).copy(alpha = 0.85f * fade)
-                    else -> androidx.compose.ui.graphics.lerp(primary, tertiary, (v - 0.72f) / 0.28f).copy(alpha = 0.95f * fade)
+                    v < 0.72f -> lerp(secondary, primary, (v - 0.35f) / 0.37f).copy(alpha = 0.85f * fade)
+                    else -> lerp(primary, tertiary, (v - 0.72f) / 0.28f).copy(alpha = 0.95f * fade)
                 }
                 drawRect(
                     color = color,
-                    topLeft = Offset(c * cellW, r * cellH),
+                    topLeft = Offset(c * cellW, y),
                     size = Size(cellW + 0.5f, cellH + 0.5f),
                 )
             }
@@ -333,21 +409,21 @@ private fun AnalogVuMetersCanvas(
     accent: Color,
     modifier: Modifier = Modifier,
 ) {
-    var needleL by remember { mutableStateOf(0f) }
-    var needleR by remember { mutableStateOf(0f) }
-    needleL += (snap.rmsL.coerceIn(0f, 1f) * 1.6f - needleL) * 0.28f
-    needleR += (snap.rmsR.coerceIn(0f, 1f) * 1.6f - needleR) * 0.28f
+    // Store smoothed needle positions in a plain remembered array (no composition-body mutation!)
+    val needles = remember { FloatArray(2) }
 
     Canvas(modifier = modifier.fillMaxSize()) {
+        needles[0] += (snap.mutableRmsL.coerceIn(0f, 1f) * 1.6f - needles[0]) * 0.28f
+        needles[1] += (snap.mutableRmsR.coerceIn(0f, 1f) * 1.6f - needles[1]) * 0.28f
         val gap = 14.dp.toPx()
         val dialW = (size.width - gap) / 2f
         val dialH = size.height
-        drawVuDial(Offset(0f, 0f), Size(dialW, dialH), needleL.coerceIn(0f, 1f), "L", accent)
-        drawVuDial(Offset(dialW + gap, 0f), Size(dialW, dialH), needleR.coerceIn(0f, 1f), "R", accent)
+        drawVuDial(Offset(0f, 0f), Size(dialW, dialH), needles[0].coerceIn(0f, 1f), "L", accent)
+        drawVuDial(Offset(dialW + gap, 0f), Size(dialW, dialH), needles[1].coerceIn(0f, 1f), "R", accent)
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVuDial(
+private fun DrawScope.drawVuDial(
     origin: Offset,
     dialSize: Size,
     level: Float,
@@ -375,7 +451,6 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVuDial(
     val startDeg = -142f
     val sweepDeg = 104f
 
-    // Warm scale arc + red peak zone
     drawArc(
         color = WarmAmber.copy(alpha = 0.65f),
         startAngle = startDeg,
@@ -395,7 +470,6 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVuDial(
         style = Stroke(width = 3.2.dp.toPx(), cap = StrokeCap.Round),
     )
 
-    // Tick marks
     for (t in 0..10) {
         val ang = Math.toRadians((startDeg + sweepDeg * t / 10f).toDouble())
         val r0 = radius * 0.84f
@@ -408,7 +482,6 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVuDial(
         )
     }
 
-    // Needle
     val needleRad = Math.toRadians((startDeg + sweepDeg * level).toDouble())
     val tip = Offset(
         pivot.x + cos(needleRad).toFloat() * (radius * 0.96f),
@@ -422,11 +495,16 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVuDial(
         cap = StrokeCap.Round,
     )
     drawCircle(color = accent, radius = 5.dp.toPx(), center = pivot)
-    drawCircle(color = if (channel == "L") SignalGreen.copy(alpha = 0.7f) else accent.copy(alpha = 0.7f), radius = 2.dp.toPx(), center = Offset(origin.x + 14.dp.toPx(), origin.y + 14.dp.toPx()))
+    drawCircle(
+        color = if (channel == "L") SignalGreen.copy(alpha = 0.7f) else accent.copy(alpha = 0.7f),
+        radius = 2.dp.toPx(),
+        center = Offset(origin.x + 14.dp.toPx(), origin.y + 14.dp.toPx()),
+    )
 }
 
 private data class Particle(
-    val angle: Float,
+    val cosA: Float,
+    val sinA: Float,
     var radius: Float,
     val speed: Float,
     val sizeDp: Float,
@@ -441,11 +519,15 @@ private fun ParticlesCanvas(
     tertiary: Color,
     modifier: Modifier = Modifier,
 ) {
-    val particles = remember {
+    val quality = rememberGraphicsQualityProfile()
+    val count = quality.particleCount
+    val particles = remember(count) {
         val rng = Random(42)
-        List(44) {
+        List(count) {
+            val angle = rng.nextFloat() * (PI * 2.0).toFloat()
             Particle(
-                angle = rng.nextFloat() * (Math.PI * 2f).toFloat(),
+                cosA = cos(angle),
+                sinA = sin(angle),
                 radius = rng.nextFloat(),
                 speed = 0.008f + rng.nextFloat() * 0.016f,
                 sizeDp = 2f + rng.nextFloat() * 4.5f,
@@ -453,34 +535,39 @@ private fun ParticlesCanvas(
             )
         }
     }
-    val bass = ((snap.spectrumOut.getOrElse(1) { 0f } + snap.spectrumOut.getOrElse(2) { 0f }) * 0.5f).coerceIn(0f, 1f)
-    val lastHash = remember { IntArray(1) }
-    val nowHash = snap.timestampMs.toInt()
-    if (nowHash != lastHash[0] && snap.timestampMs > 0L) {
-        lastHash[0] = nowHash
-        particles.forEach { p ->
-            p.radius += p.speed * (0.4f + bass * 2.4f)
-            if (p.radius > 1.05f) p.radius = 0.02f
-        }
-    }
+    val lastSeq = remember { LongArray(1) { -1L } }
 
     Canvas(modifier = modifier.fillMaxSize()) {
+        val bass = ((snap.spectrumOut.getOrElse(1) { 0f } + snap.spectrumOut.getOrElse(2) { 0f }) * 0.5f).coerceIn(0f, 1f)
+        val seq = snap.mutableSequenceId
+        if (seq != lastSeq[0] && seq > 0L) {
+            lastSeq[0] = seq
+            val stepScale = 0.4f + bass * 2.4f
+            for (i in particles.indices) {
+                val p = particles[i]
+                p.radius += p.speed * stepScale
+                if (p.radius > 1.05f) p.radius = 0.02f
+            }
+        }
+
         val cx = size.width / 2f
         val cy = size.height / 2f
         val maxR = minOf(size.width, size.height) * 0.52f
+        val glowR = maxR * (0.45f + bass * 0.35f)
         drawCircle(
             brush = Brush.radialGradient(
                 listOf(primary.copy(alpha = 0.25f + bass * 0.25f), Color.Transparent),
                 center = Offset(cx, cy),
-                radius = maxR * (0.45f + bass * 0.35f),
+                radius = glowR,
             ),
-            radius = maxR * (0.45f + bass * 0.35f),
+            radius = glowR,
             center = Offset(cx, cy),
         )
-        particles.forEach { p ->
+        for (i in particles.indices) {
+            val p = particles[i]
             val r = p.radius * maxR
-            val x = cx + cos(p.angle) * r
-            val y = cy + sin(p.angle) * r
+            val x = cx + p.cosA * r
+            val y = cy + p.sinA * r
             val color = when (p.hueIdx) {
                 0 -> primary
                 1 -> secondary

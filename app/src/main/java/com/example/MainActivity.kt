@@ -173,6 +173,13 @@ private fun SavageMusicRoot(vm: MainViewModel) {
         }
     }
 
+    LaunchedEffect(playback.playbackError) {
+        playback.playbackError?.let { err ->
+            snackbarHostState.showSnackbar(err)
+            vm.clearPlaybackError()
+        }
+    }
+
     val requestAudioPermission = {
         val perms = buildList {
             add(audioPermission)
@@ -204,11 +211,14 @@ private fun SavageMusicRoot(vm: MainViewModel) {
 
     CompositionLocalProvider(LocalGlassBackdrop provides backdropState) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Layer 1 + 2: Full-bleed living cover background + active screen recorded for real-time GPU blur!
+            // Layer 1 + 2: Full-bleed living cover background + screen capture (disabled on Player where no floating glass bar overlays it)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .glassContentBlurSource(backdropState),
+                    .glassContentBlurSource(
+                        state = backdropState,
+                        enabled = destination != AppDestination.PLAYER,
+                    ),
             ) {
                 LivingCoverBackground(
                     isPlaying = playback.isPlaying,
@@ -359,12 +369,7 @@ private fun LiquidGlassBottomNav(
     onSelect: (AppDestination) -> Unit,
 ) {
     val palette = LocalCoverPalette.current
-    val items = listOf(
-        NavEntry(AppDestination.LIBRARY, "Медиатека", Icons.Rounded.LibraryMusic, Icons.Outlined.LibraryMusic),
-        NavEntry(AppDestination.PLAYER, "Плеер", Icons.Rounded.PlayCircle, Icons.Outlined.PlayCircle),
-        NavEntry(AppDestination.STUDIO, "Студия", Icons.Rounded.Tune, Icons.Outlined.Tune),
-        NavEntry(AppDestination.SETTINGS, "Настройки", Icons.Rounded.Settings, Icons.Outlined.Settings),
-    )
+    val items = NAV_ITEMS
 
     Row(
         modifier = Modifier
@@ -419,4 +424,11 @@ private data class NavEntry(
     val label: String,
     val activeIcon: ImageVector,
     val inactiveIcon: ImageVector,
+)
+
+private val NAV_ITEMS = listOf(
+    NavEntry(AppDestination.LIBRARY, "Медиатека", Icons.Rounded.LibraryMusic, Icons.Outlined.LibraryMusic),
+    NavEntry(AppDestination.PLAYER, "Плеер", Icons.Rounded.PlayCircle, Icons.Outlined.PlayCircle),
+    NavEntry(AppDestination.STUDIO, "Студия", Icons.Rounded.Tune, Icons.Outlined.Tune),
+    NavEntry(AppDestination.SETTINGS, "Настройки", Icons.Rounded.Settings, Icons.Outlined.Settings),
 )

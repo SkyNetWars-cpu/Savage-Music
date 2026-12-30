@@ -86,14 +86,16 @@ fun LibraryScreen(
     contentPadding: PaddingValues,
 ) {
     val palette = LocalCoverPalette.current
+    val query = androidx.compose.runtime.remember(state.searchQuery) {
+        state.searchQuery.trim().lowercase()
+    }
     val filteredTracks = androidx.compose.runtime.remember(
         state.tracks,
-        state.searchQuery,
+        query,
         state.selectedAlbum,
         state.selectedArtist,
         state.selectedFolder,
     ) {
-        val query = state.searchQuery.trim().lowercase()
         state.tracks.filter { track ->
             val matchesSearch = query.isEmpty() ||
                 track.title.lowercase().contains(query) ||
@@ -106,7 +108,15 @@ fun LibraryScreen(
             matchesSearch && matchesAlbum && matchesArtist && matchesFolder
         }
     }
-    val query = state.searchQuery.trim().lowercase()
+    val albumGroups = androidx.compose.runtime.remember(state.tracks) {
+        state.tracks.groupBy { it.album }.entries.toList()
+    }
+    val artistGroups = androidx.compose.runtime.remember(state.tracks) {
+        state.tracks.groupBy { it.artist }.entries.toList()
+    }
+    val folderGroups = androidx.compose.runtime.remember(state.tracks) {
+        state.tracks.groupBy { it.folderName }.entries.toList()
+    }
 
     val showingFilteredDetail = state.selectedAlbum != null || state.selectedArtist != null || state.selectedFolder != null
 
@@ -350,8 +360,7 @@ fun LibraryScreen(
                     }
 
                     state.activeTab == LibraryTab.ALBUMS -> {
-                        val groups = state.tracks.groupBy { it.album }.entries.toList()
-                        items(groups, key = { "alb_${it.key}" }) { (album, tracks) ->
+                        items(albumGroups, key = { "alb_${it.key}" }) { (album, tracks) ->
                             GroupRowCard(
                                 title = album,
                                 subtitle = "${tracks.firstOrNull()?.artist ?: ""} • ${tracks.size} трек(ов)",
@@ -363,8 +372,7 @@ fun LibraryScreen(
                     }
 
                     state.activeTab == LibraryTab.ARTISTS -> {
-                        val groups = state.tracks.groupBy { it.artist }.entries.toList()
-                        items(groups, key = { "art_${it.key}" }) { (artist, tracks) ->
+                        items(artistGroups, key = { "art_${it.key}" }) { (artist, tracks) ->
                             GroupRowCard(
                                 title = artist,
                                 subtitle = "${tracks.map { it.album }.distinct().size} альб. • ${tracks.size} трек(ов)",
@@ -376,8 +384,7 @@ fun LibraryScreen(
                     }
 
                     state.activeTab == LibraryTab.FOLDERS -> {
-                        val groups = state.tracks.groupBy { it.folderName }.entries.toList()
-                        items(groups, key = { "fld_${it.key}" }) { (folder, tracks) ->
+                        items(folderGroups, key = { "fld_${it.key}" }) { (folder, tracks) ->
                             GroupRowCard(
                                 title = folder,
                                 subtitle = "${tracks.size} аудиофайл(ов)",

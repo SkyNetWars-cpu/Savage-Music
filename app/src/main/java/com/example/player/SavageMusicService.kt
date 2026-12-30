@@ -6,9 +6,12 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -22,8 +25,9 @@ import com.example.R
 import com.example.SavageMusicApp
 
 /**
- * Foreground MediaSessionService hosting ExoPlayer with float PCM output
- * routed through SavageDspProcessor, headset/lockscreen controls, and notification shade UI.
+ * Foreground MediaSessionService hosting ExoPlayer with SavageDspProcessor (32-bit float internal math).
+ * Uses native float AudioTrack output on physical devices (e.g. Redmi Android 10+) and falls back to
+ * universal 16-bit PCM AudioTrack output on emulators where float AudioTrack can be silent.
  */
 @OptIn(UnstableApi::class)
 class SavageMusicService : MediaSessionService() {
@@ -36,6 +40,9 @@ class SavageMusicService : MediaSessionService() {
         createNotificationChannel()
 
         val app = application as SavageMusicApp
+        val useFloatAudioTrack = !isEmulatorDevice()
+        Log.i(TAG, "Initializing ExoPlayer AudioSink: floatAudioTrack=$useFloatAudioTrack (internal DSP is always 32-bit float)")
+
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
                 context: Context,
@@ -43,12 +50,12 @@ class SavageMusicService : MediaSessionService() {
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink {
                 return DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(true)
+                    .setEnableFloatOutput(useFloatAudioTrack)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .setAudioProcessors(arrayOf(app.dspProcessor))
                     .build()
             }
-        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -59,7 +66,18 @@ class SavageMusicService : MediaSessionService() {
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
-            .build()
+            .build().apply {
+                volume = 1.0f
+                addListener(object : Player.Listener {
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        Log.i(TAG, "isPlaying=$isPlaying state=$playbackState pos=$currentPosition dur=$duration")
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        Log.e(TAG, "Playback error [${error.errorCodeName}]: ${error.message}", error)
+                    }
+                })
+            }
 
         val sessionActivityIntent = PendingIntent.getActivity(
             this,
@@ -121,7 +139,28 @@ class SavageMusicService : MediaSessionService() {
         }
     }
 
+    private fun isEmulatorDevice(): Boolean {
+        val fp = Build.FINGERPRINT.lowercase()
+        val model = Build.MODEL.lowercase()
+        val hw = Build.HARDWARE.lowercase()
+        val product = Build.PRODUCT.lowercase()
+        val brand = Build.BRAND.lowercase()
+        val device = Build.DEVICE.lowercase()
+        return fp.startsWith("generic") ||
+            fp.contains("emu") ||
+            fp.contains("test-keys") && (hw.contains("goldfish") || hw.contains("ranchu") || hw.contains("cutf")) ||
+            model.contains("emulator") ||
+            model.contains("android sdk built for") ||
+            hw.contains("goldfish") ||
+            hw.contains("ranchu") ||
+            hw.contains("cutf") ||
+            product.contains("sdk_gphone") ||
+            product.contains("emulator") ||
+            (brand.startsWith("generic") && device.startsWith("generic"))
+    }
+
     companion object {
+        private const val TAG = "SavageAudio"
         const val CHANNEL_ID = "savage_music_playback"
         const val NOTIFICATION_ID = 1042
     }

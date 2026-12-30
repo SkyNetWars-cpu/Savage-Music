@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import android.os.Build
 import androidx.compose.foundation.border
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
@@ -12,7 +11,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -29,7 +27,9 @@ import androidx.compose.ui.unit.dp
 
 /**
  * Holds real-time Compose GraphicsLayers used for Apple/HyperOS-style
- * DARK SMOKED frosted glass with genuine GPU backdrop blur and zero milky overexposure.
+ * DARK SMOKED frosted glass with adaptive GPU backdrop blur.
+ * Automatically scales blur radius down on mid-tier hardware and skips
+ * full-screen content capture on screens without floating blur overlays.
  */
 @Stable
 class GlassBackdropState(
@@ -37,18 +37,20 @@ class GlassBackdropState(
     val blurredContentLayer: GraphicsLayer,
     val sharpAmbientLayer: GraphicsLayer,
     val blurredAmbientLayer: GraphicsLayer,
-    val supportsHardwareBlur: Boolean,
+    val quality: GraphicsQualityProfile,
 ) {
+    val supportsHardwareBlur: Boolean get() = quality.supportsHardwareBlur
+
     init {
-        if (supportsHardwareBlur) {
+        if (quality.supportsHardwareBlur) {
             blurredContentLayer.renderEffect = BlurEffect(
-                radiusX = 52f,
-                radiusY = 52f,
+                radiusX = quality.contentBlurRadiusPx,
+                radiusY = quality.contentBlurRadiusPx,
                 edgeTreatment = TileMode.Clamp,
             )
             blurredAmbientLayer.renderEffect = BlurEffect(
-                radiusX = 64f,
-                radiusY = 64f,
+                radiusX = quality.ambientBlurRadiusPx,
+                radiusY = quality.ambientBlurRadiusPx,
                 edgeTreatment = TileMode.Clamp,
             )
         }
@@ -63,48 +65,59 @@ fun rememberGlassBackdropState(): GlassBackdropState {
     val blurredContent = rememberGraphicsLayer()
     val sharpAmbient = rememberGraphicsLayer()
     val blurredAmbient = rememberGraphicsLayer()
-    val supportsBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val quality = rememberGraphicsQualityProfile()
 
-    return remember(sharpContent, blurredContent, sharpAmbient, blurredAmbient, supportsBlur) {
+    return remember(sharpContent, blurredContent, sharpAmbient, blurredAmbient, quality) {
         GlassBackdropState(
             sharpContentLayer = sharpContent,
             blurredContentLayer = blurredContent,
             sharpAmbientLayer = sharpAmbient,
             blurredAmbientLayer = blurredAmbient,
-            supportsHardwareBlur = supportsBlur,
+            quality = quality,
         )
     }
 }
 
-fun Modifier.glassAmbientBlurSource(state: GlassBackdropState): Modifier = drawWithContent {
-    state.sharpAmbientLayer.record {
-        this@drawWithContent.drawContent()
-    }
-    drawLayer(state.sharpAmbientLayer)
-    if (state.supportsHardwareBlur) {
-        state.blurredAmbientLayer.record {
+fun Modifier.glassAmbientBlurSource(state: GlassBackdropState): Modifier =
+    if (!state.supportsHardwareBlur) {
+        this
+    } else {
+        drawWithContent {
+            state.sharpAmbientLayer.record {
+                this@drawWithContent.drawContent()
+            }
             drawLayer(state.sharpAmbientLayer)
+            state.blurredAmbientLayer.record {
+                drawLayer(state.sharpAmbientLayer)
+            }
         }
     }
-}
 
-fun Modifier.glassContentBlurSource(state: GlassBackdropState): Modifier = drawWithContent {
-    state.sharpContentLayer.record {
-        this@drawWithContent.drawContent()
-    }
-    drawLayer(state.sharpContentLayer)
-    if (state.supportsHardwareBlur) {
-        state.blurredContentLayer.record {
+/**
+ * Records scrolling screen content for floating overlays (Dynamic Island / bottom nav bar).
+ * When [enabled] is false (e.g. on NowPlayingScreen where no bottom glass overlays exist),
+ * skips GraphicsLayer recording and BlurEffect rendering entirely.
+ */
+fun Modifier.glassContentBlurSource(state: GlassBackdropState, enabled: Boolean = true): Modifier =
+    if (!enabled || !state.supportsHardwareBlur) {
+        this
+    } else {
+        drawWithContent {
+            state.sharpContentLayer.record {
+                this@drawWithContent.drawContent()
+            }
             drawLayer(state.sharpContentLayer)
+            state.blurredContentLayer.record {
+                drawLayer(state.sharpContentLayer)
+            }
         }
     }
-}
 
 /**
  * Refined dark smoked frosted glass (Apple iOS / Xiaomi HyperOS style):
  * - Real soft drop shadow for physical elevation & depth
- * - Real GPU-blurred backdrop sampled at exact root screen coordinates
- * - Deep smoked obsidian scrim (0.68..0.80f) so white text always reads effortlessly
+ * - Real GPU-blurred backdrop sampled at exact root screen coordinates (adaptive per device tier)
+ * - Deep smoked obsidian scrim so white text always reads effortlessly
  * - Delicate 0.7.dp hairline specular top rim (never overexposed or neon)
  */
 fun Modifier.realLiquidGlass(
@@ -117,6 +130,7 @@ fun Modifier.realLiquidGlass(
 ): Modifier = composed {
     val backdrop = LocalGlassBackdrop.current
     val pos = remember { FloatArray(2) }
+    val hasHardwareBlur = backdrop?.supportsHardwareBlur == true
 
     this
         .then(
@@ -129,15 +143,18 @@ fun Modifier.realLiquidGlass(
                 )
             } else Modifier
         )
-        .onGloballyPositioned { coords ->
-            val p = coords.positionInRoot()
-            pos[0] = p.x
-            pos[1] = p.y
-        }
+        .then(
+            if (hasHardwareBlur) {
+                Modifier.onGloballyPositioned { coords ->
+                    val p = coords.positionInRoot()
+                    pos[0] = p.x
+                    pos[1] = p.y
+                }
+            } else Modifier
+        )
         .clip(shape)
         .drawBehind {
-            // 1. Real blurred backdrop layer behind this panel
-            if (backdrop != null && backdrop.supportsHardwareBlur) {
+            if (hasHardwareBlur) {
                 val targetLayer = if (useFullContentBlur) {
                     backdrop.blurredContentLayer
                 } else {
@@ -150,11 +167,11 @@ fun Modifier.realLiquidGlass(
                 }
             }
 
-            // 2. Deep smoked obsidian tint (prevents milky overexposure, preserves crisp text contrast!)
-            val baseAlpha = if (useFullContentBlur) scrimAlpha.coerceAtLeast(0.70f) else scrimAlpha.coerceAtLeast(0.62f)
-            drawRect(color = tintColor.copy(alpha = baseAlpha))
+            // Slightly deeper smoked scrim when hardware blur is disabled (low-RAM / API < 31)
+            val fallbackBoost = if (hasHardwareBlur) 0f else 0.16f
+            val baseAlpha = (if (useFullContentBlur) scrimAlpha.coerceAtLeast(0.70f) else scrimAlpha.coerceAtLeast(0.62f)) + fallbackBoost
+            drawRect(color = tintColor.copy(alpha = baseAlpha.coerceAtMost(0.94f)))
 
-            // 3. Very subtle velvet vertical sheen (2-4% white at top edge only)
             drawRect(
                 brush = Brush.verticalGradient(
                     colors = listOf(

@@ -22,6 +22,6 @@ class SavageMusicApp : Application() {
         dspProcessor = SavageDspProcessor()
         preferencesStore = PreferencesStore(this)
         repository = SavageRepository(SavageDatabase.getInstance(this))
-        libraryScanner = AudioLibraryScanner(this)
+        libraryScanner = AudioLibraryScanner(this, repository)
     }
 }
