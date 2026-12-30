@@ -60,6 +60,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.AutoEqDatabase
 import com.example.data.model.DspSettings
 import com.example.data.model.RepeatModeState
@@ -77,10 +78,12 @@ import com.example.ui.theme.SignalGreen
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun NowPlayingScreen(
     playback: PlaybackUiState,
+    positionMsFlow: StateFlow<Long>,
     dsp: DspSettings,
     visualizerType: VisualizerType,
     isFavorite: Boolean,
@@ -106,12 +109,6 @@ fun NowPlayingScreen(
         label = "art_scale",
     )
 
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubFraction by remember { mutableFloatStateOf(0f) }
-
-    val progress = if (playback.durationMs > 0L) {
-        (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
     val activeEffects = dsp.activeEffectsCount()
 
     Column(
@@ -261,48 +258,15 @@ fun NowPlayingScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        // Scrubber
-        Slider(
-            value = if (isScrubbing) scrubFraction else progress,
-            onValueChange = {
-                isScrubbing = true
-                scrubFraction = it
-            },
-            onValueChangeFinished = {
-                isScrubbing = false
-                onSeek((scrubFraction * playback.durationMs).toLong())
-            },
-            colors = SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = palette.primary,
-                inactiveTrackColor = Color.White.copy(alpha = 0.16f),
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("player_seek_slider"),
+        // Isolated seek section: only this subtree recomposes on 500 ms position ticks.
+        PlayerSeekSection(
+            positionMsFlow = positionMsFlow,
+            durationMs = playback.durationMs,
+            qualityBadge = track?.qualityBadge ?: "PCM 32-bit float",
+            accentColor = palette.primary,
+            badgeColor = palette.tertiary,
+            onSeek = onSeek,
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = Cp1251TagDecoder.formatDuration(
-                    if (isScrubbing) (scrubFraction * playback.durationMs).toLong() else playback.positionMs
-                ),
-                style = MaterialTheme.typography.labelMedium,
-                color = TextSecondary,
-            )
-            Text(
-                text = track?.qualityBadge ?: "PCM 32-bit float",
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.tertiary,
-            )
-            Text(
-                text = Cp1251TagDecoder.formatDuration(playback.durationMs),
-                style = MaterialTheme.typography.labelMedium,
-                color = TextSecondary,
-            )
-        }
 
         Spacer(Modifier.height(14.dp))
 
@@ -411,4 +375,64 @@ private fun LiveVisualizerSlot(
         snapshot = telemetry,
         modifier = modifier,
     )
+}
+
+@Composable
+private fun PlayerSeekSection(
+    positionMsFlow: StateFlow<Long>,
+    durationMs: Long,
+    qualityBadge: String,
+    accentColor: Color,
+    badgeColor: Color,
+    onSeek: (Long) -> Unit,
+) {
+    val positionMs by positionMsFlow.collectAsStateWithLifecycle()
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubFraction by remember { mutableFloatStateOf(0f) }
+
+    val progress = if (durationMs > 0L) {
+        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    Slider(
+        value = if (isScrubbing) scrubFraction else progress,
+        onValueChange = {
+            isScrubbing = true
+            scrubFraction = it
+        },
+        onValueChangeFinished = {
+            isScrubbing = false
+            onSeek((scrubFraction * durationMs).toLong())
+        },
+        colors = SliderDefaults.colors(
+            thumbColor = Color.White,
+            activeTrackColor = accentColor,
+            inactiveTrackColor = Color.White.copy(alpha = 0.16f),
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("player_seek_slider"),
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = Cp1251TagDecoder.formatDuration(
+                if (isScrubbing) (scrubFraction * durationMs).toLong() else positionMs
+            ),
+            style = MaterialTheme.typography.labelMedium,
+            color = TextSecondary,
+        )
+        Text(
+            text = qualityBadge,
+            style = MaterialTheme.typography.labelSmall,
+            color = badgeColor,
+        )
+        Text(
+            text = Cp1251TagDecoder.formatDuration(durationMs),
+            style = MaterialTheme.typography.labelMedium,
+            color = TextSecondary,
+        )
+    }
 }

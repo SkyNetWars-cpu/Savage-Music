@@ -1,5 +1,7 @@
 package com.example.dsp
 
+import androidx.compose.runtime.Immutable
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -12,10 +14,11 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Immutable-by-convention view over a triple-buffered telemetry slot.
- * Arrays are owned by AudioTelemetryBus's 3-slot pool so steady-state updates
- * perform zero heap allocations on either the audio or worker thread.
+ * Fully immutable audio telemetry snapshot published to Compose UI.
+ * Because every field and backing array belongs exclusively to this snapshot once published,
+ * UI Canvas rendering can never observe partially overwritten data from the worker thread.
  */
+@Immutable
 class AudioTelemetrySnapshot(
     val sequenceId: Long = 0L,
     val spectrumOut: FloatArray = FloatArray(AudioTelemetryBus.SPECTRUM_BINS),
@@ -31,52 +34,22 @@ class AudioTelemetrySnapshot(
     val gainReductionDb: Float = 0f,
     val sampleRateHz: Int = 44100,
     val timestampMs: Long = 0L,
-) {
-    /** Mutable backing fields written exclusively by the single worker thread into an inactive slot. */
-    @Volatile var mutableSequenceId: Long = sequenceId
-        internal set
-    @Volatile var mutableRmsL: Float = rmsL
-        internal set
-    @Volatile var mutableRmsR: Float = rmsR
-        internal set
-    @Volatile var mutablePeakDbMax: Float = peakDbMax
-        internal set
-    @Volatile var mutableRmsDbL: Float = rmsDbL
-        internal set
-    @Volatile var mutableRmsDbR: Float = rmsDbR
-        internal set
-    @Volatile var mutableCorrelation: Float = correlation
-        internal set
-    @Volatile var mutableGainReductionDb: Float = gainReductionDb
-        internal set
-    @Volatile var mutableSampleRateHz: Int = sampleRateHz
-        internal set
-    @Volatile var mutableTimestampMs: Long = timestampMs
-        internal set
-}
+)
 
 /**
- * Zero-allocation, non-blocking audio telemetry pipeline:
+ * Thread-safe, wait-free audio telemetry pipeline:
  *
- * Audio Thread  --[lock-free SPSC ring buffer]-->  Daemon Worker Thread  --[triple buffer]-->  Compose UI
+ * Audio Thread  --[lock-free SPSC ring buffer, zero alloc]-->  Single Worker Thread  --[immutable snapshot]-->  Compose UI
  *
- * - Audio thread only stores 4 primitive floats and increments a write cursor (wait-free, never blocks, never allocates).
- * - Heavy FFT (2x 512-pt with precomputed twiddle tables), RMS, Peak, Stereo Correlation and smoothing
- *   run exclusively on a low-priority background daemon thread.
- * - When no UI consumers are attached (paused or app backgrounded/stopped), analysis halts completely
- *   and the worker thread parks with zero CPU usage.
+ * Strict single-writer ownership guarantees:
+ * - Audio thread writes ONLY: ringInL/R, ringOutL/R, writeIdx, currentSampleRate, latestGainReductionDb.
+ * - Worker thread writes ONLY: readIdx, frameFill, workInL/R, workOutL/R, fftReal/Imag, smoothSpecOut/In, latest.
+ * - Control calls (publishSilence / releaseConsumer) NEVER mutate worker-owned state directly;
+ *   they set AtomicBoolean command flags and unpark the worker so all resets execute race-free on one thread.
  */
-object AudioTelemetryBus {
-    const val SPECTRUM_BINS = 40
-    const val WAVEFORM_POINTS = 64
-    private const val FFT_SIZE = 512
-    private const val HALF_FFT = FFT_SIZE / 2
-
-    // Power-of-two capacity (~185 ms at 44.1 kHz) so masking replaces modulo.
-    private const val RING_CAPACITY = 8192
-    private const val RING_MASK = RING_CAPACITY - 1
-
-    // SPSC ring buffer arrays (written by audio thread, read by worker thread).
+class TelemetryPipeline(
+    private val autoStartWorker: Boolean = true,
+) {
     private val ringInL = FloatArray(RING_CAPACITY)
     private val ringInR = FloatArray(RING_CAPACITY)
     private val ringOutL = FloatArray(RING_CAPACITY)
@@ -87,86 +60,36 @@ object AudioTelemetryBus {
     @Volatile private var currentSampleRate = 44100
     @Volatile private var latestGainReductionDb = 0f
 
-    // Consumer ref-count: worker only runs FFT when at least one foreground UI consumer is active.
+    // Consumer ref-count & cross-thread control flags (never touch worker state directly).
     private val activeConsumers = AtomicInteger(0)
+    private val pendingReset = AtomicBoolean(false)
+    private val pendingSilence = AtomicBoolean(false)
+    private val isShutdown = AtomicBoolean(false)
+
     @Volatile private var workerThread: Thread? = null
     private val workerLock = Any()
 
-    // Dropped/skipped frames counter (diagnostics only).
+    // Diagnostics counters
     private val droppedFrames = AtomicLong(0L)
+    private val pushedSamples = AtomicLong(0L)
 
-    // Triple-buffered snapshot slots (no allocations after class init).
-    private val slots = Array(3) { AudioTelemetrySnapshot() }
-    private var nextSlotIdx = 0
-    private val sequenceCounter = AtomicLong(1L)
-
+    // Published immutable snapshot sequence (updated exclusively by worker thread).
+    private val sequenceCounter = AtomicLong(0L)
     private val silentSnapshot = AudioTelemetrySnapshot()
     val latest = AtomicReference(silentSnapshot)
 
-    // Precomputed FFT & Hann window tables (zero trig in hot loops).
-    private val hann = FloatArray(FFT_SIZE) { i ->
-        (0.5 * (1.0 - cos(2.0 * PI * i / (FFT_SIZE - 1)))).toFloat()
-    }
-    private val bitRev = IntArray(FFT_SIZE).also { table ->
-        val bits = 9 // log2(512)
-        for (i in 0 until FFT_SIZE) {
-            var x = i
-            var r = 0
-            for (b in 0 until bits) {
-                r = (r shl 1) or (x and 1)
-                x = x ushr 1
-            }
-            table[i] = r
-        }
-    }
-    // Twiddle factors for butterfly stages len = 2, 4, 8, ..., 512 (total half-size entries = 511)
-    private val twiddleCos = FloatArray(FFT_SIZE)
-    private val twiddleSin = FloatArray(FFT_SIZE)
-    private val stageOffsets = IntArray(10)
-
-    init {
-        var offset = 0
-        var len = 2
-        var stage = 0
-        while (len <= FFT_SIZE) {
-            val half = len ushr 1
-            stageOffsets[stage] = offset
-            val angStep = -2.0 * PI / len
-            for (j in 0 until half) {
-                twiddleCos[offset + j] = cos(angStep * j).toFloat()
-                twiddleSin[offset + j] = sin(angStep * j).toFloat()
-            }
-            offset += half
-            len = len shl 1
-            stage++
-        }
-    }
-
-    // Worker-owned scratch arrays (never touched by audio or UI threads).
+    // Worker-owned scratch arrays (NEVER accessed by audio thread or UI thread).
     private val workInL = FloatArray(FFT_SIZE)
     private val workInR = FloatArray(FFT_SIZE)
     private val workOutL = FloatArray(FFT_SIZE)
     private val workOutR = FloatArray(FFT_SIZE)
     private val fftReal = FloatArray(FFT_SIZE)
     private val fftImag = FloatArray(FFT_SIZE)
-    private val smoothSpecOut = FloatArray(SPECTRUM_BINS)
-    private val smoothSpecIn = FloatArray(SPECTRUM_BINS)
+    private val smoothSpecOut = FloatArray(AudioTelemetryBus.SPECTRUM_BINS)
+    private val smoothSpecIn = FloatArray(AudioTelemetryBus.SPECTRUM_BINS)
     private var frameFill = 0
+    private var lastPublishNs = 0L
 
-    // Precomputed logarithmic bin boundaries for mapping 256 FFT bins -> 40 display bands.
-    private val binStart = IntArray(SPECTRUM_BINS)
-    private val binEnd = IntArray(SPECTRUM_BINS)
-
-    init {
-        for (b in 0 until SPECTRUM_BINS) {
-            val start = (2 + (b * b * 0.145).toInt()).coerceIn(1, HALF_FFT - 2)
-            val end = (start + 1 + (b * 0.25).toInt()).coerceIn(start + 1, HALF_FFT - 1)
-            binStart[b] = start
-            binEnd[b] = end
-        }
-    }
-
-    /** True only when at least one foreground UI visualizer/analyzer is actively observing telemetry. */
     @Volatile
     var isAnalysisEnabled: Boolean = false
         private set
@@ -174,26 +97,27 @@ object AudioTelemetryBus {
     fun acquireConsumer() {
         val count = activeConsumers.incrementAndGet()
         isAnalysisEnabled = count > 0
-        ensureWorkerStarted()
-        workerThread?.let { LockSupport.unpark(it) }
+        if (autoStartWorker && !isShutdown.get()) {
+            ensureWorkerStarted()
+            workerThread?.let { LockSupport.unpark(it) }
+        }
     }
 
     fun releaseConsumer() {
-        val count = activeConsumers.decrementAndGet().coerceAtLeast(0)
-        if (activeConsumers.get() < 0) activeConsumers.set(0)
+        val count = activeConsumers.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
         isAnalysisEnabled = count > 0
         if (!isAnalysisEnabled) {
-            // Reset ring read cursor so stale samples aren't analyzed when resuming.
-            readIdx.set(writeIdx.get())
-            frameFill = 0
+            pendingReset.set(true)
+            workerThread?.let { LockSupport.unpark(it) }
         }
     }
 
     fun activeConsumerCount(): Int = activeConsumers.get()
     fun getDroppedFrameCount(): Long = droppedFrames.get()
+    fun getPushedSampleCount(): Long = pushedSamples.get()
 
     /**
-     * Wait-free, zero-allocation push called from the real-time ExoPlayer audio thread.
+     * Wait-free, zero-allocation push called exclusively from the audio thread.
      * Drops silently if analysis is inactive or if the ring buffer is momentarily full.
      */
     fun pushSample(
@@ -220,12 +144,10 @@ object AudioTelemetryBus {
         ringOutL[idx] = outL
         ringOutR[idx] = outR
         writeIdx.lazySet(w + 1L)
+        pushedSamples.lazySet(pushedSamples.get() + 1L)
     }
 
-    /**
-     * Called in bulk once per audio buffer by SavageDspProcessor to wake the parked worker
-     * without paying wake cost on every single sample.
-     */
+    /** Called once per audio buffer to wake the parked worker when enough samples accumulated. */
     fun notifySamplesAvailable() {
         if (!isAnalysisEnabled) return
         val w = writeIdx.get()
@@ -235,29 +157,37 @@ object AudioTelemetryBus {
         }
     }
 
+    /**
+     * Requests a silence snapshot & ring reset on the worker thread.
+     * Safe to call from any thread (UI / PlaybackManager / tests) without racing the worker.
+     */
     fun publishSilence() {
-        smoothSpecOut.fill(0f)
-        smoothSpecIn.fill(0f)
-        frameFill = 0
-        readIdx.set(writeIdx.get())
-        val seq = sequenceCounter.incrementAndGet()
-        val slot = slots[nextSlotIdx]
-        nextSlotIdx = (nextSlotIdx + 1) % slots.size
-        slot.spectrumOut.fill(0f)
-        slot.spectrumIn.fill(0f)
-        slot.waveformL.fill(0f)
-        slot.waveformR.fill(0f)
-        slot.mutableSequenceId = seq
-        slot.mutableRmsL = 0f
-        slot.mutableRmsR = 0f
-        slot.mutablePeakDbMax = -60f
-        slot.mutableRmsDbL = -60f
-        slot.mutableRmsDbR = -60f
-        slot.mutableCorrelation = 1f
-        slot.mutableGainReductionDb = 0f
-        slot.mutableSampleRateHz = currentSampleRate
-        slot.mutableTimestampMs = System.currentTimeMillis()
-        latest.set(slot)
+        pendingSilence.set(true)
+        pendingReset.set(true)
+        val wt = workerThread
+        if (wt != null) {
+            LockSupport.unpark(wt)
+        } else if (!autoStartWorker) {
+            // Single-threaded test mode with no live worker running.
+            drainAndAnalyzeSingleThreaded(forcePublish = true)
+        } else {
+            // No worker has ever started yet: publish a fresh immutable silent snapshot directly.
+            val seq = sequenceCounter.incrementAndGet()
+            latest.set(
+                AudioTelemetrySnapshot(
+                    sequenceId = seq,
+                    sampleRateHz = currentSampleRate,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            )
+            pendingSilence.set(false)
+            pendingReset.set(false)
+        }
+    }
+
+    fun resetCountersForTest() {
+        droppedFrames.set(0L)
+        pushedSamples.set(0L)
     }
 
     private fun ensureWorkerStarted() {
@@ -274,26 +204,65 @@ object AudioTelemetryBus {
     }
 
     private fun runWorkerLoop() {
-        while (true) {
+        while (!isShutdown.get()) {
+            val handledControl = processPendingControlFlags()
             if (!isAnalysisEnabled) {
-                LockSupport.parkNanos(120_000_000L) // 120 ms idle sleep when no consumer attached
+                if (!handledControl) {
+                    LockSupport.parkNanos(IDLE_PARK_NS)
+                }
                 continue
             }
-
-            val processed = drainAndAnalyze()
-            if (!processed) {
-                LockSupport.parkNanos(16_000_000L) // ~16 ms poll while waiting for next FFT block
+            val produced = drainAndAnalyzeInternal(forcePublish = false)
+            if (!produced && !handledControl) {
+                LockSupport.parkNanos(ACTIVE_PARK_NS)
             }
         }
     }
 
-    /** Exposed for unit tests to drive worker analysis deterministically without sleeping. */
-    internal fun drainAndAnalyze(): Boolean {
+    /** Exposed ONLY for isolated unit tests created with autoStartWorker = false. */
+    internal fun drainAndAnalyzeSingleThreaded(forcePublish: Boolean = true): Boolean {
+        check(!autoStartWorker) {
+            "Do not call drainAndAnalyzeSingleThreaded when live worker thread is active"
+        }
+        val handled = processPendingControlFlags()
+        return drainAndAnalyzeInternal(forcePublish = forcePublish) || handled
+    }
+
+    /**
+     * Executed exclusively by the single worker thread (or single-threaded test owner).
+     * Processes pending silence/reset commands atomically before reading new samples.
+     */
+    private fun processPendingControlFlags(): Boolean {
+        val doSilence = pendingSilence.getAndSet(false)
+        val doReset = pendingReset.getAndSet(false)
+        if (!doSilence && !doReset) return false
+
+        smoothSpecOut.fill(0f)
+        smoothSpecIn.fill(0f)
+        frameFill = 0
+        // Only the worker advances readIdx (strict single-writer invariant).
+        readIdx.lazySet(writeIdx.get())
+
+        if (doSilence) {
+            val seq = sequenceCounter.incrementAndGet()
+            latest.set(
+                AudioTelemetrySnapshot(
+                    sequenceId = seq,
+                    sampleRateHz = currentSampleRate,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            )
+            lastPublishNs = System.nanoTime()
+        }
+        return true
+    }
+
+    private fun drainAndAnalyzeInternal(forcePublish: Boolean): Boolean {
         var w = writeIdx.get()
         var r = readIdx.get()
         if (w <= r) return false
 
-        // If worker fell far behind (> 2048 samples), jump to the latest FFT window to stay real-time
+        // Keep latency bounded if worker fell behind > 4 FFT windows.
         if (w - r > FFT_SIZE * 4) {
             r = w - FFT_SIZE
             frameFill = 0
@@ -311,9 +280,13 @@ object AudioTelemetryBus {
 
             if (frameFill == FFT_SIZE) {
                 frameFill = 0
-                computeAndPublishSlot()
-                produced = true
-                // Only publish the newest frame if multiple blocks queued up
+                val nowNs = System.nanoTime()
+                val shouldPublish = forcePublish || (nowNs - lastPublishNs >= MIN_PUBLISH_INTERVAL_NS)
+                if (shouldPublish) {
+                    computeAndPublishImmutableSnapshot()
+                    lastPublishNs = nowNs
+                    produced = true
+                }
                 w = writeIdx.get()
                 if (w - r > FFT_SIZE) {
                     r = w - FFT_SIZE
@@ -324,7 +297,7 @@ object AudioTelemetryBus {
         return produced
     }
 
-    private fun computeAndPublishSlot() {
+    private fun computeAndPublishImmutableSnapshot() {
         var sumSqL = 0.0
         var sumSqR = 0.0
         var cross = 0.0
@@ -347,30 +320,39 @@ object AudioTelemetryBus {
         val denom = sqrt(sumSqL * sumSqR)
         val corr = if (denom > 1e-9) (cross / denom).toFloat().coerceIn(-1f, 1f) else 1f
 
-        val slot = slots[nextSlotIdx]
-        nextSlotIdx = (nextSlotIdx + 1) % slots.size
+        val outSpectrum = FloatArray(AudioTelemetryBus.SPECTRUM_BINS)
+        val inSpectrum = FloatArray(AudioTelemetryBus.SPECTRUM_BINS)
+        computeSpectrum(workOutL, workOutR, smoothSpecOut, outSpectrum)
+        computeSpectrum(workInL, workInR, smoothSpecIn, inSpectrum)
 
-        computeSpectrum(workOutL, workOutR, smoothSpecOut, slot.spectrumOut)
-        computeSpectrum(workInL, workInR, smoothSpecIn, slot.spectrumIn)
-
-        val stride = FFT_SIZE / WAVEFORM_POINTS
-        for (i in 0 until WAVEFORM_POINTS) {
+        val waveL = FloatArray(AudioTelemetryBus.WAVEFORM_POINTS)
+        val waveR = FloatArray(AudioTelemetryBus.WAVEFORM_POINTS)
+        val stride = FFT_SIZE / AudioTelemetryBus.WAVEFORM_POINTS
+        for (i in 0 until AudioTelemetryBus.WAVEFORM_POINTS) {
             val srcIdx = i * stride
-            slot.waveformL[i] = workOutL[srcIdx]
-            slot.waveformR[i] = workOutR[srcIdx]
+            waveL[i] = workOutL[srcIdx]
+            waveR[i] = workOutR[srcIdx]
         }
 
-        slot.mutableSequenceId = sequenceCounter.incrementAndGet()
-        slot.mutableRmsL = rmsL
-        slot.mutableRmsR = rmsR
-        slot.mutablePeakDbMax = linearToDb(maxPeak)
-        slot.mutableRmsDbL = linearToDb(rmsL)
-        slot.mutableRmsDbR = linearToDb(rmsR)
-        slot.mutableCorrelation = corr
-        slot.mutableGainReductionDb = latestGainReductionDb
-        slot.mutableSampleRateHz = currentSampleRate
-        slot.mutableTimestampMs = System.currentTimeMillis()
-        latest.set(slot)
+        val seq = sequenceCounter.incrementAndGet()
+        latest.set(
+            AudioTelemetrySnapshot(
+                sequenceId = seq,
+                spectrumOut = outSpectrum,
+                spectrumIn = inSpectrum,
+                waveformL = waveL,
+                waveformR = waveR,
+                rmsL = rmsL,
+                rmsR = rmsR,
+                peakDbMax = linearToDb(maxPeak),
+                rmsDbL = linearToDb(rmsL),
+                rmsDbR = linearToDb(rmsR),
+                correlation = corr,
+                gainReductionDb = latestGainReductionDb,
+                sampleRateHz = currentSampleRate,
+                timestampMs = System.currentTimeMillis(),
+            )
+        )
     }
 
     private fun computeSpectrum(
@@ -385,7 +367,7 @@ object AudioTelemetryBus {
         }
         fftInPlace(fftReal, fftImag)
 
-        for (b in 0 until SPECTRUM_BINS) {
+        for (b in 0 until AudioTelemetryBus.SPECTRUM_BINS) {
             val start = binStart[b]
             val end = binEnd[b]
             var magSum = 0f
@@ -410,7 +392,6 @@ object AudioTelemetryBus {
 
     private fun fftInPlace(real: FloatArray, imag: FloatArray) {
         val n = real.size
-        // Bit-reversal permutation using precomputed table
         for (i in 0 until n) {
             val j = bitRev[i]
             if (i < j) {
@@ -418,7 +399,6 @@ object AudioTelemetryBus {
                 val ti = imag[i]; imag[i] = imag[j]; imag[j] = ti
             }
         }
-        // Cooley-Tukey radix-2 butterflies with precomputed twiddle factors
         var len = 2
         var stage = 0
         while (len <= n) {
@@ -449,7 +429,93 @@ object AudioTelemetryBus {
         }
     }
 
-    private fun linearToDb(linear: Float): Float {
-        return if (linear <= 1e-4f) -60f else (20.0 * log10(linear.toDouble())).toFloat().coerceIn(-60f, 6f)
+    companion object {
+        const val FFT_SIZE = 512
+        private const val HALF_FFT = FFT_SIZE / 2
+        const val RING_CAPACITY = 8192
+        private const val RING_MASK = RING_CAPACITY - 1
+
+        // Cap UI snapshot publication to ~30 Hz (allocated on worker thread only, zero audio-thread alloc).
+        private const val MIN_PUBLISH_INTERVAL_NS = 33_000_000L
+        private const val ACTIVE_PARK_NS = 16_000_000L
+        private const val IDLE_PARK_NS = 120_000_000L
+
+        private val hann = FloatArray(FFT_SIZE) { i ->
+            (0.5 * (1.0 - cos(2.0 * PI * i / (FFT_SIZE - 1)))).toFloat()
+        }
+        private val bitRev = IntArray(FFT_SIZE).also { table ->
+            val bits = 9
+            for (i in 0 until FFT_SIZE) {
+                var x = i
+                var r = 0
+                for (b in 0 until bits) {
+                    r = (r shl 1) or (x and 1)
+                    x = x ushr 1
+                }
+                table[i] = r
+            }
+        }
+        private val twiddleCos = FloatArray(FFT_SIZE)
+        private val twiddleSin = FloatArray(FFT_SIZE)
+        private val stageOffsets = IntArray(10)
+        private val binStart = IntArray(AudioTelemetryBus.SPECTRUM_BINS)
+        private val binEnd = IntArray(AudioTelemetryBus.SPECTRUM_BINS)
+
+        init {
+            var offset = 0
+            var len = 2
+            var stage = 0
+            while (len <= FFT_SIZE) {
+                val half = len ushr 1
+                stageOffsets[stage] = offset
+                val angStep = -2.0 * PI / len
+                for (j in 0 until half) {
+                    twiddleCos[offset + j] = cos(angStep * j).toFloat()
+                    twiddleSin[offset + j] = sin(angStep * j).toFloat()
+                }
+                offset += half
+                len = len shl 1
+                stage++
+            }
+            for (b in 0 until AudioTelemetryBus.SPECTRUM_BINS) {
+                val start = (2 + (b * b * 0.145).toInt()).coerceIn(1, HALF_FFT - 2)
+                val end = (start + 1 + (b * 0.25).toInt()).coerceIn(start + 1, HALF_FFT - 1)
+                binStart[b] = start
+                binEnd[b] = end
+            }
+        }
+
+        private fun linearToDb(linear: Float): Float {
+            return if (linear <= 1e-4f) -60f else (20.0 * log10(linear.toDouble())).toFloat().coerceIn(-60f, 6f)
+        }
     }
+}
+
+/**
+ * Application-wide telemetry singleton delegating to a thread-safe [TelemetryPipeline].
+ */
+object AudioTelemetryBus {
+    const val SPECTRUM_BINS = 40
+    const val WAVEFORM_POINTS = 64
+
+    val defaultPipeline = TelemetryPipeline(autoStartWorker = true)
+
+    val latest: AtomicReference<AudioTelemetrySnapshot> get() = defaultPipeline.latest
+    val isAnalysisEnabled: Boolean get() = defaultPipeline.isAnalysisEnabled
+
+    fun acquireConsumer() = defaultPipeline.acquireConsumer()
+    fun releaseConsumer() = defaultPipeline.releaseConsumer()
+    fun activeConsumerCount(): Int = defaultPipeline.activeConsumerCount()
+    fun getDroppedFrameCount(): Long = defaultPipeline.getDroppedFrameCount()
+    fun pushSample(
+        inL: Float,
+        inR: Float,
+        outL: Float,
+        outR: Float,
+        limiterGainReductionDb: Float,
+        sampleRateHz: Int,
+    ) = defaultPipeline.pushSample(inL, inR, outL, outR, limiterGainReductionDb, sampleRateHz)
+
+    fun notifySamplesAvailable() = defaultPipeline.notifySamplesAvailable()
+    fun publishSilence() = defaultPipeline.publishSilence()
 }

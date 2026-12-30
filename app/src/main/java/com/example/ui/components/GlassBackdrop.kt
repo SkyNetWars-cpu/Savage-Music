@@ -26,10 +26,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
- * Holds real-time Compose GraphicsLayers used for Apple/HyperOS-style
- * DARK SMOKED frosted glass with adaptive GPU backdrop blur.
- * Automatically scales blur radius down on mid-tier hardware and skips
- * full-screen content capture on screens without floating blur overlays.
+ * Holds Compose GraphicsLayers used for Apple/HyperOS-style dark smoked frosted glass
+ * with adaptive GPU backdrop blur.
+ *
+ * Optimizations:
+ * - Content blur recording is completely skipped on screens without floating bottom glass overlays.
+ * - Ambient blur layer skips re-recording/re-blurring when the background is static (paused) and
+ *   palette/size have not changed.
  */
 @Stable
 class GlassBackdropState(
@@ -40,6 +43,10 @@ class GlassBackdropState(
     val quality: GraphicsQualityProfile,
 ) {
     val supportsHardwareBlur: Boolean get() = quality.supportsHardwareBlur
+
+    var lastAmbientPaletteKey: Int = 0
+    var lastAmbientWidth: Int = 0
+    var lastAmbientHeight: Int = 0
 
     init {
         if (quality.supportsHardwareBlur) {
@@ -78,18 +85,35 @@ fun rememberGlassBackdropState(): GlassBackdropState {
     }
 }
 
-fun Modifier.glassAmbientBlurSource(state: GlassBackdropState): Modifier =
+fun Modifier.glassAmbientBlurSource(
+    state: GlassBackdropState,
+    isAnimated: Boolean = true,
+    paletteKey: Int = 0,
+): Modifier =
     if (!state.supportsHardwareBlur) {
         this
     } else {
         drawWithContent {
-            state.sharpAmbientLayer.record {
-                this@drawWithContent.drawContent()
+            val w = size.width.toInt()
+            val h = size.height.toInt()
+            val layerEmpty = state.blurredAmbientLayer.size.width == 0 || state.blurredAmbientLayer.size.height == 0
+            val changed = layerEmpty ||
+                w != state.lastAmbientWidth ||
+                h != state.lastAmbientHeight ||
+                paletteKey != state.lastAmbientPaletteKey
+
+            if (isAnimated || changed) {
+                state.lastAmbientWidth = w
+                state.lastAmbientHeight = h
+                state.lastAmbientPaletteKey = paletteKey
+                state.sharpAmbientLayer.record {
+                    this@drawWithContent.drawContent()
+                }
+                state.blurredAmbientLayer.record {
+                    drawLayer(state.sharpAmbientLayer)
+                }
             }
             drawLayer(state.sharpAmbientLayer)
-            state.blurredAmbientLayer.record {
-                drawLayer(state.sharpAmbientLayer)
-            }
         }
     }
 
@@ -113,13 +137,6 @@ fun Modifier.glassContentBlurSource(state: GlassBackdropState, enabled: Boolean 
         }
     }
 
-/**
- * Refined dark smoked frosted glass (Apple iOS / Xiaomi HyperOS style):
- * - Real soft drop shadow for physical elevation & depth
- * - Real GPU-blurred backdrop sampled at exact root screen coordinates (adaptive per device tier)
- * - Deep smoked obsidian scrim so white text always reads effortlessly
- * - Delicate 0.7.dp hairline specular top rim (never overexposed or neon)
- */
 fun Modifier.realLiquidGlass(
     shape: Shape,
     useFullContentBlur: Boolean = false,
@@ -167,7 +184,6 @@ fun Modifier.realLiquidGlass(
                 }
             }
 
-            // Slightly deeper smoked scrim when hardware blur is disabled (low-RAM / API < 31)
             val fallbackBoost = if (hasHardwareBlur) 0f else 0.16f
             val baseAlpha = (if (useFullContentBlur) scrimAlpha.coerceAtLeast(0.70f) else scrimAlpha.coerceAtLeast(0.62f)) + fallbackBoost
             drawRect(color = tintColor.copy(alpha = baseAlpha.coerceAtMost(0.94f)))

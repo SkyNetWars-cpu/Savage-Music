@@ -103,12 +103,12 @@ fun rememberAudioTelemetry(isPlaying: Boolean): AudioTelemetrySnapshot {
     LaunchedEffect(active) {
         if (!active) {
             snapshot = AudioTelemetryBus.latest.get()
-            lastSeq = snapshot.mutableSequenceId
+            lastSeq = snapshot.sequenceId
             return@LaunchedEffect
         }
         while (true) {
             val latest = AudioTelemetryBus.latest.get()
-            val seq = latest.mutableSequenceId
+            val seq = latest.sequenceId
             if (seq != lastSeq) {
                 lastSeq = seq
                 snapshot = latest
@@ -369,7 +369,7 @@ private fun WaterfallCanvas(
     val headAndSeq = remember(totalRows) { LongArray(2) { -1L } } // [headIdx, lastSeq]
 
     Canvas(modifier = modifier.fillMaxSize().clip(RoundedCornerShape(14.dp))) {
-        val seq = snap.mutableSequenceId
+        val seq = snap.sequenceId
         if (seq != headAndSeq[1] && seq > 0L) {
             headAndSeq[1] = seq
             val nextHead = if (headAndSeq[0] <= 0L) (totalRows - 1L) else (headAndSeq[0] - 1L)
@@ -413,8 +413,8 @@ private fun AnalogVuMetersCanvas(
     val needles = remember { FloatArray(2) }
 
     Canvas(modifier = modifier.fillMaxSize()) {
-        needles[0] += (snap.mutableRmsL.coerceIn(0f, 1f) * 1.6f - needles[0]) * 0.28f
-        needles[1] += (snap.mutableRmsR.coerceIn(0f, 1f) * 1.6f - needles[1]) * 0.28f
+        needles[0] += (snap.rmsL.coerceIn(0f, 1f) * 1.6f - needles[0]) * 0.28f
+        needles[1] += (snap.rmsR.coerceIn(0f, 1f) * 1.6f - needles[1]) * 0.28f
         val gap = 14.dp.toPx()
         val dialW = (size.width - gap) / 2f
         val dialH = size.height
@@ -539,7 +539,7 @@ private fun ParticlesCanvas(
 
     Canvas(modifier = modifier.fillMaxSize()) {
         val bass = ((snap.spectrumOut.getOrElse(1) { 0f } + snap.spectrumOut.getOrElse(2) { 0f }) * 0.5f).coerceIn(0f, 1f)
-        val seq = snap.mutableSequenceId
+        val seq = snap.sequenceId
         if (seq != lastSeq[0] && seq > 0L) {
             lastSeq[0] = seq
             val stepScale = 0.4f + bass * 2.4f

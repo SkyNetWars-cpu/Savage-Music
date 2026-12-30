@@ -15,10 +15,12 @@ import com.example.data.model.RepeatModeState
 import com.example.data.model.Track
 import com.example.data.model.VisualizerType
 import com.example.data.scanner.DemoTrackGenerator
+import com.example.data.scanner.LibraryScanResult
 import com.example.player.PlaybackManager
 import com.example.player.PlaybackUiState
 import com.example.ui.components.extractCoverPalette
 import com.example.ui.theme.CoverPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +32,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
 
 data class LibraryUiState(
     val tracks: List<Track> = emptyList(),
@@ -76,6 +81,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastPaletteArtKey: String? = null
     private var dspSaveJob: Job? = null
     private var paletteJob: Job? = null
+    private var scanJob: Job? = null
+    private val scanGeneration = AtomicLong(0L)
+    private val scanMutex = Mutex()
+    private var lastDeviceTracks: List<Track> = emptyList()
 
     private val playbackManager = PlaybackManager(
         context = application,
@@ -98,6 +107,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val playbackState: StateFlow<PlaybackUiState> = playbackManager.state
+    val positionMs: StateFlow<Long> = playbackManager.positionMs
 
     private var demoTracks: List<Track> = emptyList()
     private var initialRestoreDone = false
@@ -112,7 +122,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             playbackManager.connect(snapshot.repeatMode, snapshot.shuffleEnabled)
 
             demoTracks = DemoTrackGenerator.getOrCreateDemoTracks(app)
-            refreshLibrary(hasPermission = false, initialSnapshot = snapshot)
+            scheduleLibraryScan(hasPermission = false, initialSnapshot = snapshot)
 
             // Ignore high-frequency lastPositionMs / dspJson churn from DataStore so the root UI
             // does not recompose every 5 seconds during background playback.
@@ -138,29 +148,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onPermissionResult(granted: Boolean) {
         _libraryState.update { it.copy(hasPermission = granted) }
-        viewModelScope.launch {
-            refreshLibrary(hasPermission = granted, initialSnapshot = _prefs.value)
-        }
+        scheduleLibraryScan(hasPermission = granted, initialSnapshot = _prefs.value)
     }
 
     fun rescanLibrary() {
-        viewModelScope.launch {
-            refreshLibrary(hasPermission = _libraryState.value.hasPermission, initialSnapshot = null)
+        scheduleLibraryScan(hasPermission = _libraryState.value.hasPermission, initialSnapshot = null)
+    }
+
+    private fun scheduleLibraryScan(hasPermission: Boolean, initialSnapshot: UserPreferences?) {
+        val gen = scanGeneration.incrementAndGet()
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
+            scanMutex.withLock {
+                if (gen != scanGeneration.get()) return@withLock
+                refreshLibrary(gen = gen, hasPermission = hasPermission, initialSnapshot = initialSnapshot)
+            }
         }
     }
 
-    private suspend fun refreshLibrary(hasPermission: Boolean, initialSnapshot: UserPreferences?) {
+    private suspend fun refreshLibrary(
+        gen: Long,
+        hasPermission: Boolean,
+        initialSnapshot: UserPreferences?,
+    ) {
         _libraryState.update { it.copy(isScanning = true) }
-        val deviceTracks = if (hasPermission) {
-            scanner.scanDeviceAudio(fixCp1251 = _prefs.value.fixCp1251Tags)
+        var scanErrorMessage: String? = null
+        val deviceTracks: List<Track> = if (hasPermission) {
+            try {
+                when (val result = scanner.scanDeviceAudio(fixCp1251 = _prefs.value.fixCp1251Tags)) {
+                    is LibraryScanResult.Success -> {
+                        lastDeviceTracks = result.tracks
+                        result.tracks
+                    }
+                    is LibraryScanResult.Error -> {
+                        scanErrorMessage = result.message
+                        lastDeviceTracks
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
         } else {
+            lastDeviceTracks = emptyList()
             emptyList()
         }
+
+        if (gen != scanGeneration.get()) return
+
         val showDemo = _prefs.value.showDemoTracksWhenEmpty
+        val imported = _libraryState.value.importedTracks
         val combined = buildList {
-            addAll(_libraryState.value.importedTracks)
+            addAll(imported)
             addAll(deviceTracks)
-            if ((deviceTracks.isEmpty() && _libraryState.value.importedTracks.isEmpty()) || showDemo) {
+            // Never replace user library with demo tracks if scan returned an error.
+            if (scanErrorMessage == null && ((deviceTracks.isEmpty() && imported.isEmpty()) || showDemo)) {
+                addAll(demoTracks)
+            } else if (scanErrorMessage != null && deviceTracks.isEmpty() && imported.isEmpty() && showDemo) {
                 addAll(demoTracks)
             }
         }.distinctBy { it.id }
@@ -170,6 +213,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 tracks = combined,
                 isScanning = false,
                 hasPermission = hasPermission || it.hasPermission,
+                statusMessage = scanErrorMessage ?: it.statusMessage,
             )
         }
 
@@ -339,7 +383,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setFixCp1251(enabled: Boolean) {
         viewModelScope.launch {
             prefsStore.setFixCp1251Tags(enabled)
-            refreshLibrary(hasPermission = _libraryState.value.hasPermission, initialSnapshot = null)
+            scheduleLibraryScan(hasPermission = _libraryState.value.hasPermission, initialSnapshot = null)
         }
     }
 
@@ -350,11 +394,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setShowDemoTracks(enabled: Boolean) {
         viewModelScope.launch {
             prefsStore.setShowDemoTracks(enabled)
-            refreshLibrary(hasPermission = _libraryState.value.hasPermission, initialSnapshot = null)
+            scheduleLibraryScan(hasPermission = _libraryState.value.hasPermission, initialSnapshot = null)
         }
     }
 
     override fun onCleared() {
+        scanJob?.cancel()
         dspSaveJob?.cancel()
         paletteJob?.cancel()
         playbackManager.release()

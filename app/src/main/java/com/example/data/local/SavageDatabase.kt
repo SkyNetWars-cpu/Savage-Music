@@ -130,8 +130,22 @@ interface FavoriteTrackDao {
     suspend fun remove(trackId: String)
 }
 
+data class TrackCacheSignature(
+    val id: String,
+    val dateModified: Long,
+    val sizeBytes: Long,
+    val durationMs: Long,
+    val fixCp1251Applied: Boolean,
+)
+
 @Dao
 interface CachedTrackDao {
+    @Query("SELECT id, dateModified, sizeBytes, durationMs, fixCp1251Applied FROM cached_tracks")
+    suspend fun getSignatures(): List<TrackCacheSignature>
+
+    @Query("SELECT * FROM cached_tracks WHERE id IN (:ids)")
+    suspend fun getByIds(ids: List<String>): List<CachedTrackEntity>
+
     @Query("SELECT * FROM cached_tracks")
     suspend fun getAll(): List<CachedTrackEntity>
 
@@ -182,6 +196,24 @@ abstract class SavageDatabase : RoomDatabase() {
 class SavageRepository(private val db: SavageDatabase) {
     val profiles: Flow<List<DspProfileEntity>> = db.dspProfileDao().observeAll()
     val favoriteIds: Flow<List<String>> = db.favoriteTrackDao().observeIds()
+
+    suspend fun getCachedTrackSignatures(): Map<String, TrackCacheSignature> {
+        val list = db.cachedTrackDao().getSignatures()
+        val map = HashMap<String, TrackCacheSignature>(list.size)
+        for (sig in list) map[sig.id] = sig
+        return map
+    }
+
+    suspend fun getCachedTracksByIds(ids: List<String>): Map<String, CachedTrackEntity> {
+        if (ids.isEmpty()) return emptyMap()
+        val map = HashMap<String, CachedTrackEntity>(ids.size)
+        ids.chunked(500).forEach { chunk ->
+            for (entity in db.cachedTrackDao().getByIds(chunk)) {
+                map[entity.id] = entity
+            }
+        }
+        return map
+    }
 
     suspend fun getCachedTracks(): List<CachedTrackEntity> = db.cachedTrackDao().getAll()
 

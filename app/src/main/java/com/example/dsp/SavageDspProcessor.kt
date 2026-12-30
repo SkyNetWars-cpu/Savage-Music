@@ -41,7 +41,9 @@ import kotlin.math.tanh
  * 14. Loudness+ Makeup Gain & True-Peak Brickwall Limiter (-0.3 dBFS ceiling)
  */
 @UnstableApi
-class SavageDspProcessor : BaseAudioProcessor() {
+class SavageDspProcessor(
+    private val telemetryPipeline: TelemetryPipeline = AudioTelemetryBus.defaultPipeline,
+) : BaseAudioProcessor() {
 
     @Volatile
     private var liveSettings: DspSettings = DspSettings()
@@ -53,6 +55,8 @@ class SavageDspProcessor : BaseAudioProcessor() {
     private var cachedReplayGainDb: Float = Float.NaN
     private var sampleRate: Int = 44100
     private var channelCount: Int = 2
+    private var telemetryStride: Int = 1
+    private var telemetryFrameCounter: Int = 0
 
     // Preallocated scratch pair — zero heap allocation inside queueInput/processStereoFloat
     private val framePair = FloatArray(2)
@@ -109,6 +113,8 @@ class SavageDspProcessor : BaseAudioProcessor() {
         }
         sampleRate = inputAudioFormat.sampleRate.coerceAtLeast(8000)
         channelCount = inputAudioFormat.channelCount
+        telemetryStride = computeTelemetryStride(sampleRate)
+        telemetryFrameCounter = 0
         updateTimeConstants(sampleRate.toDouble())
         hrtf.setSampleRate(sampleRate)
         cachedSettings = null
@@ -242,31 +248,33 @@ class SavageDspProcessor : BaseAudioProcessor() {
 
         val outBuf = replaceOutputBuffer(bytesToCopy).order(ByteOrder.nativeOrder())
         val bypass = !cachedHasActiveProcessing || channelCount < 2
-        val telemetryOn = AudioTelemetryBus.isAnalysisEnabled
+        val telemetryOn = telemetryPipeline.isAnalysisEnabled
+        val stride = telemetryStride
+        val sr = sampleRate
 
         if (bypass) {
             // Bit-exact zero-modification passthrough without ByteBuffer.duplicate() allocation
             if (telemetryOn && channelCount >= 2) {
-                val stride = if (sampleRate > 48000) 2 else 1
                 var p = startPos
                 var f = 0
                 while (f < frameCount) {
-                    val l: Float
-                    val r: Float
-                    if (isFloat) {
-                        l = inputBuffer.getFloat(p)
-                        r = inputBuffer.getFloat(p + 4)
-                    } else {
-                        l = inputBuffer.getShort(p) / 32768f
-                        r = inputBuffer.getShort(p + 2) / 32768f
+                    if (telemetryFrameCounter == 0) {
+                        val l: Float
+                        val r: Float
+                        if (isFloat) {
+                            l = inputBuffer.getFloat(p)
+                            r = inputBuffer.getFloat(p + 4)
+                        } else {
+                            l = inputBuffer.getShort(p) / 32768f
+                            r = inputBuffer.getShort(p + 2) / 32768f
+                        }
+                        telemetryPipeline.pushSample(l, r, l, r, 0f, sr)
                     }
-                    if (stride == 1 || (f and 1) == 0) {
-                        AudioTelemetryBus.pushSample(l, r, l, r, 0f, sampleRate)
-                    }
+                    if (++telemetryFrameCounter >= stride) telemetryFrameCounter = 0
                     p += frameSize
                     f++
                 }
-                AudioTelemetryBus.notifySamplesAvailable()
+                telemetryPipeline.notifySamplesAvailable()
             }
             if (remaining == bytesToCopy) {
                 outBuf.put(inputBuffer)
@@ -280,7 +288,6 @@ class SavageDspProcessor : BaseAudioProcessor() {
             return
         }
 
-        val sr = sampleRate
         val pair = framePair
         val invShort = 1f / 32768f
         val extraCh = channelCount - 2
@@ -296,7 +303,10 @@ class SavageDspProcessor : BaseAudioProcessor() {
                 outBuf.putFloat(outR)
                 for (c in 0 until extraCh) outBuf.putFloat(inputBuffer.getFloat())
                 if (telemetryOn) {
-                    AudioTelemetryBus.pushSample(inL, inR, outL, outR, limiterGainReductionDb, sr)
+                    if (telemetryFrameCounter == 0) {
+                        telemetryPipeline.pushSample(inL, inR, outL, outR, limiterGainReductionDb, sr)
+                    }
+                    if (++telemetryFrameCounter >= stride) telemetryFrameCounter = 0
                 }
             }
         } else {
@@ -310,15 +320,24 @@ class SavageDspProcessor : BaseAudioProcessor() {
                 outBuf.putShort((outR.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
                 for (c in 0 until extraCh) outBuf.putShort(inputBuffer.getShort())
                 if (telemetryOn) {
-                    AudioTelemetryBus.pushSample(inL, inR, outL, outR, limiterGainReductionDb, sr)
+                    if (telemetryFrameCounter == 0) {
+                        telemetryPipeline.pushSample(inL, inR, outL, outR, limiterGainReductionDb, sr)
+                    }
+                    if (++telemetryFrameCounter >= stride) telemetryFrameCounter = 0
                 }
             }
         }
 
         if (telemetryOn) {
-            AudioTelemetryBus.notifySamplesAvailable()
+            telemetryPipeline.notifySamplesAvailable()
         }
         outBuf.flip()
+    }
+
+    private fun computeTelemetryStride(sr: Int): Int = when {
+        sr > 144_000 -> 4 // 176.4 / 192 kHz -> ~44.1 / 48 kHz telemetry
+        sr > 72_000 -> 2  // 88.2 / 96 kHz -> ~44.1 / 48 kHz telemetry
+        else -> 1         // <= 48 kHz -> 1:1 telemetry
     }
 
     /**

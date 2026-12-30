@@ -3,6 +3,7 @@ package com.example.ui.components
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -43,11 +44,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalInspectionMode
@@ -70,58 +73,82 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarmAmber
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.math.cos
 import kotlin.math.sin
 
+private val coverPaletteCache = LruCache<String, CoverPalette>(32)
+private val paletteExtractMutex = Mutex()
+
 /**
- * Extracts a gentle, muted dark-harmonized CoverPalette from album artwork
- * so the background feels calm and cohesive rather than harsh neon.
+ * Extracts a gentle, muted dark-harmonized CoverPalette from album artwork.
+ * Results are cached in an in-memory LRU cache keyed by artwork identity, and decoding
+ * is serialized by a Mutex so rapid track skipping never piles up parallel bitmap decodes.
  */
 suspend fun extractCoverPalette(context: Context, track: Track?): CoverPalette =
     withContext(Dispatchers.IO) {
         if (track == null) return@withContext CoverPalette()
-        val bitmap = try {
-            val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-            when {
-                track.bundledArtRes != null ->
-                    BitmapFactory.decodeResource(context.resources, track.bundledArtRes, opts)
-                track.artworkUri != null ->
-                    context.contentResolver.openInputStream(Uri.parse(track.artworkUri))?.use {
-                        BitmapFactory.decodeStream(it, null, opts)
-                    }
-                else -> null
+        val cacheKey = track.bundledArtRes?.let { "res_$it" } ?: track.artworkUri ?: return@withContext CoverPalette()
+
+        synchronized(coverPaletteCache) {
+            coverPaletteCache.get(cacheKey)?.let { return@withContext it }
+        }
+
+        paletteExtractMutex.withLock {
+            synchronized(coverPaletteCache) {
+                coverPaletteCache.get(cacheKey)?.let { return@withContext it }
             }
-        } catch (_: Exception) {
-            null
-        } ?: return@withContext CoverPalette()
 
-        try {
-            val palette = Palette.from(bitmap).maximumColorCount(16).generate()
-            val primaryInt = palette.getMutedColor(
-                palette.getVibrantColor(palette.getDominantColor(0xFFA4B8F5.toInt()))
-            )
-            val secondaryInt = palette.getDarkVibrantColor(
-                palette.getMutedColor(0xFFC5AED9.toInt())
-            )
-            val tertiaryInt = palette.getLightMutedColor(0xFFDEC4A2.toInt())
-            val darkInt = palette.getDarkMutedColor(0xFF141824.toInt())
+            val bitmap = try {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                when {
+                    track.bundledArtRes != null ->
+                        BitmapFactory.decodeResource(context.resources, track.bundledArtRes, opts)
+                    track.artworkUri != null ->
+                        context.contentResolver.openInputStream(Uri.parse(track.artworkUri))?.use {
+                            BitmapFactory.decodeStream(it, null, opts)
+                        }
+                    else -> null
+                }
+            } catch (_: Exception) {
+                null
+            } ?: return@withContext CoverPalette()
 
-            // Blend heavily with gentle muted anchors to avoid jarring oversaturated tones
-            val p = lerp(Color(primaryInt), IceCyan, 0.52f)
-            val s = lerp(Color(secondaryInt), ElectricAzure, 0.56f)
-            val t = lerp(Color(tertiaryInt), WarmAmber, 0.62f)
-            val d = lerp(Color(darkInt), ObsidianBg, 0.62f)
-            CoverPalette(primary = p, secondary = s, tertiary = t, darkWash = d)
-        } catch (_: Exception) {
-            CoverPalette()
-        } finally {
-            bitmap.recycle()
+            val extracted = try {
+                val palette = Palette.from(bitmap).maximumColorCount(16).generate()
+                val primaryInt = palette.getMutedColor(
+                    palette.getVibrantColor(palette.getDominantColor(0xFFA4B8F5.toInt()))
+                )
+                val secondaryInt = palette.getDarkVibrantColor(
+                    palette.getMutedColor(0xFFC5AED9.toInt())
+                )
+                val tertiaryInt = palette.getLightMutedColor(0xFFDEC4A2.toInt())
+                val darkInt = palette.getDarkMutedColor(0xFF141824.toInt())
+
+                val p = lerp(Color(primaryInt), IceCyan, 0.52f)
+                val s = lerp(Color(secondaryInt), ElectricAzure, 0.56f)
+                val t = lerp(Color(tertiaryInt), WarmAmber, 0.62f)
+                val d = lerp(Color(darkInt), ObsidianBg, 0.62f)
+                CoverPalette(primary = p, secondary = s, tertiary = t, darkWash = d)
+            } catch (_: Exception) {
+                CoverPalette()
+            } finally {
+                bitmap.recycle()
+            }
+
+            synchronized(coverPaletteCache) {
+                coverPaletteCache.put(cacheKey, extracted)
+            }
+            extracted
         }
     }
 
 /**
  * Soft atmospheric background derived gently from the active album artwork.
+ * Caches vertical and radial gradient Brushes in drawWithCache and translates pre-built
+ * orbs via GPU matrix transforms so animation frames perform zero Brush allocations.
  */
 @Composable
 fun LivingCoverBackground(
@@ -135,9 +162,9 @@ fun LivingCoverBackground(
     val darkWash by animateColorAsState(palette.darkWash, tween(900), label = "bg_d")
 
     val isStarted = rememberIsLifecycleStarted()
-    val phase = if (isPlaying && isStarted) {
+    val phaseState = if (isPlaying && isStarted) {
         val transition = rememberInfiniteTransition(label = "living_bg")
-        val animated by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 0f,
             targetValue = (Math.PI * 2.0).toFloat(),
             animationSpec = infiniteRepeatable(
@@ -146,43 +173,51 @@ fun LivingCoverBackground(
             ),
             label = "living_phase",
         )
-        animated
-    } else {
-        0.9f
-    }
+    } else null
 
-    Canvas(modifier = modifier.fillMaxSize()) {
-        drawRect(
-            brush = Brush.verticalGradient(
-                colors = listOf(darkWash, ObsidianBg, Color(0xFF07080B)),
-            )
-        )
-        val w = size.width
-        val h = size.height
-        val boost = intensity.coerceIn(0.4f, 1.0f)
+    val boost = intensity.coerceIn(0.4f, 1.0f)
 
-        val orb1 = Offset(w * (0.22f + 0.12f * cos(phase)), h * (0.14f + 0.05f * sin(phase)))
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(primary.copy(alpha = 0.24f * boost), Color.Transparent),
-                center = orb1,
-                radius = w * 0.85f,
-            ),
-            radius = w * 0.85f,
-            center = orb1,
-        )
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .drawWithCache {
+                val w = size.width
+                val h = size.height
+                val orb1R = w * 0.85f
+                val orb2R = w * 0.90f
+                val bgBrush = Brush.verticalGradient(
+                    colors = listOf(darkWash, ObsidianBg, Color(0xFF07080B)),
+                    startY = 0f,
+                    endY = h,
+                )
+                val orb1Brush = Brush.radialGradient(
+                    colors = listOf(primary.copy(alpha = 0.24f * boost), Color.Transparent),
+                    center = Offset.Zero,
+                    radius = orb1R,
+                )
+                val orb2Brush = Brush.radialGradient(
+                    colors = listOf(secondary.copy(alpha = 0.18f * boost), Color.Transparent),
+                    center = Offset.Zero,
+                    radius = orb2R,
+                )
+                onDrawBehind {
+                    val phase = phaseState?.value ?: 0.9f
+                    drawRect(brush = bgBrush)
 
-        val orb2 = Offset(w * (0.82f - 0.12f * sin(phase * 0.8f)), h * (0.58f + 0.06f * cos(phase)))
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(secondary.copy(alpha = 0.18f * boost), Color.Transparent),
-                center = orb2,
-                radius = w * 0.90f,
-            ),
-            radius = w * 0.90f,
-            center = orb2,
-        )
-    }
+                    val ox1 = w * (0.22f + 0.12f * cos(phase))
+                    val oy1 = h * (0.14f + 0.05f * sin(phase))
+                    withTransform({ translate(left = ox1, top = oy1) }) {
+                        drawCircle(brush = orb1Brush, radius = orb1R, center = Offset.Zero)
+                    }
+
+                    val ox2 = w * (0.82f - 0.12f * sin(phase * 0.8f))
+                    val oy2 = h * (0.58f + 0.06f * cos(phase))
+                    withTransform({ translate(left = ox2, top = oy2) }) {
+                        drawCircle(brush = orb2Brush, radius = orb2R, center = Offset.Zero)
+                    }
+                }
+            }
+    )
 }
 
 /**

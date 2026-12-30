@@ -85,7 +85,7 @@ fun StudioLiveAnalyzerCard(
                     color = TextSecondary,
                 )
                 Text(
-                    text = "${telemetry.mutableSampleRateHz / 1000f} kHz • 32-bit float",
+                    text = "${telemetry.sampleRateHz / 1000f} kHz • 32-bit float",
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.primary,
                 )
@@ -158,23 +158,23 @@ fun StudioLiveAnalyzerCard(
             ) {
                 MetricReadout(
                     label = "ПИК",
-                    value = "%.1f dB".format(telemetry.mutablePeakDbMax),
-                    color = if (telemetry.mutablePeakDbMax > -0.5f) ClipRed else TextPrimary,
+                    value = "%.1f dB".format(telemetry.peakDbMax),
+                    color = if (telemetry.peakDbMax > -0.5f) ClipRed else TextPrimary,
                 )
                 MetricReadout(
                     label = "RMS L/R",
-                    value = "%.0f / %.0f".format(telemetry.mutableRmsDbL, telemetry.mutableRmsDbR),
+                    value = "%.0f / %.0f".format(telemetry.rmsDbL, telemetry.rmsDbR),
                     color = TextSecondary,
                 )
                 MetricReadout(
                     label = "КОРР.",
-                    value = "%+.2f".format(telemetry.mutableCorrelation),
-                    color = if (telemetry.mutableCorrelation >= 0f) SignalGreen else WarmAmber,
+                    value = "%+.2f".format(telemetry.correlation),
+                    color = if (telemetry.correlation >= 0f) SignalGreen else WarmAmber,
                 )
                 MetricReadout(
                     label = "ЛИМИТ GR",
-                    value = "%.1f dB".format(telemetry.mutableGainReductionDb),
-                    color = if (telemetry.mutableGainReductionDb < -0.5f) WarmAmber else TextMuted,
+                    value = "%.1f dB".format(telemetry.gainReductionDb),
+                    color = if (telemetry.gainReductionDb < -0.5f) WarmAmber else TextMuted,
                 )
             }
         }

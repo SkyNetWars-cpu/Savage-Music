@@ -29,6 +29,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,10 +42,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.Track
 import com.example.ui.theme.LocalCoverPalette
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Floating Apple-style Dynamic Island pill displayed in minimized mode.
@@ -143,7 +146,8 @@ fun DynamicIslandPill(
 fun ClassicMiniPlayerBar(
     track: Track,
     isPlaying: Boolean,
-    progress: Float,
+    positionMsFlow: StateFlow<Long>,
+    durationMs: Long,
     onExpand: () -> Unit,
     onTogglePlay: () -> Unit,
     onNext: () -> Unit,
@@ -216,14 +220,31 @@ fun ClassicMiniPlayerBar(
                     )
                 }
             }
-            LinearProgressIndicator(
-                progress = { progress.coerceIn(0f, 1f) },
+            MiniPlayerProgressBar(
+                positionMsFlow = positionMsFlow,
+                durationMs = durationMs,
                 color = palette.primary,
-                trackColor = Color.White.copy(alpha = 0.08f),
-                modifier = Modifier.fillMaxWidth().height(2.dp),
             )
         }
     }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(
+    positionMsFlow: StateFlow<Long>,
+    durationMs: Long,
+    color: Color,
+) {
+    val positionMs by positionMsFlow.collectAsStateWithLifecycle()
+    val progress = if (durationMs > 0L) {
+        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    LinearProgressIndicator(
+        progress = { progress },
+        color = color,
+        trackColor = Color.White.copy(alpha = 0.08f),
+        modifier = Modifier.fillMaxWidth().height(2.dp),
+    )
 }
 
 @Composable

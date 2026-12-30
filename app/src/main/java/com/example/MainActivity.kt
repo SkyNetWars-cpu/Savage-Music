@@ -194,10 +194,6 @@ private fun SavageMusicRoot(vm: MainViewModel) {
         openAudioLauncher.launch(arrayOf("audio/*"))
     }
 
-    val progress = if (playback.durationMs > 0L) {
-        (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-
     val backdropState = rememberGlassBackdropState()
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -220,10 +216,15 @@ private fun SavageMusicRoot(vm: MainViewModel) {
                         enabled = destination != AppDestination.PLAYER,
                     ),
             ) {
+                val ambientPaletteKey = LocalCoverPalette.current.hashCode()
                 LivingCoverBackground(
                     isPlaying = playback.isPlaying,
                     intensity = if (destination == AppDestination.PLAYER) 1.15f else 0.92f,
-                    modifier = Modifier.glassAmbientBlurSource(backdropState),
+                    modifier = Modifier.glassAmbientBlurSource(
+                        state = backdropState,
+                        isAnimated = playback.isPlaying,
+                        paletteKey = ambientPaletteKey,
+                    ),
                 )
 
                 val screenInsets = PaddingValues(
@@ -264,6 +265,7 @@ private fun SavageMusicRoot(vm: MainViewModel) {
 
                         AppDestination.PLAYER -> NowPlayingScreen(
                             playback = playback,
+                            positionMsFlow = vm.positionMs,
                             dsp = dsp,
                             visualizerType = prefs.visualizerType,
                             isFavorite = playback.currentTrack?.let { favoriteIds.contains(it.id) } ?: false,
@@ -337,7 +339,8 @@ private fun SavageMusicRoot(vm: MainViewModel) {
                             ClassicMiniPlayerBar(
                                 track = currentTrack,
                                 isPlaying = playback.isPlaying,
-                                progress = progress,
+                                positionMsFlow = vm.positionMs,
+                                durationMs = playback.durationMs,
                                 onExpand = { vm.navigateTo(AppDestination.PLAYER) },
                                 onTogglePlay = { vm.togglePlayPause() },
                                 onNext = { vm.nextTrack() },

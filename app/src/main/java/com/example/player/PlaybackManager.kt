@@ -35,7 +35,6 @@ data class PlaybackUiState(
     val currentIndex: Int = -1,
     val currentTrack: Track? = null,
     val isPlaying: Boolean = false,
-    val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val repeatMode: RepeatModeState = RepeatModeState.OFF,
     val shuffleEnabled: Boolean = false,
@@ -56,6 +55,9 @@ class PlaybackManager(
 
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
+
+    private val _positionMs = MutableStateFlow(0L)
+    val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
 
     private var trackLookup: Map<String, Track> = emptyMap()
 
@@ -146,11 +148,10 @@ class PlaybackManager(
                 if (!mc.isPlaying) break
                 val pos = mc.currentPosition.coerceAtLeast(0L)
                 val dur = mc.duration.coerceAtLeast(0L)
-                _state.update {
-                    it.copy(
-                        positionMs = pos,
-                        durationMs = if (dur > 0L) dur else (it.currentTrack?.durationMs ?: 0L),
-                    )
+                _positionMs.value = pos
+                val resolvedDur = if (dur > 0L) dur else (_state.value.currentTrack?.durationMs ?: 0L)
+                if (resolvedDur != _state.value.durationMs) {
+                    _state.update { it.copy(durationMs = resolvedDur) }
                 }
                 val now = System.currentTimeMillis()
                 if (now - lastPersistAt > 5000L) {
@@ -169,7 +170,7 @@ class PlaybackManager(
 
     private fun persistNow() {
         val track = _state.value.currentTrack ?: return
-        val pos = controller?.currentPosition ?: _state.value.positionMs
+        val pos = controller?.currentPosition ?: _positionMs.value
         onPersistPosition(track.id, pos.coerceAtLeast(0L))
     }
 
@@ -180,12 +181,12 @@ class PlaybackManager(
         val idx = mc.currentMediaItemIndex
         val dur = mc.duration.coerceAtLeast(0L)
         val changed = track?.id != _state.value.currentTrack?.id
+        _positionMs.value = mc.currentPosition.coerceAtLeast(0L)
         _state.update {
             it.copy(
                 currentIndex = idx,
                 currentTrack = track,
                 isPlaying = mc.isPlaying,
-                positionMs = mc.currentPosition.coerceAtLeast(0L),
                 durationMs = if (dur > 0L) dur else (track?.durationMs ?: 0L),
                 repeatMode = media3ToRepeat(mc.repeatMode),
                 shuffleEnabled = mc.shuffleModeEnabled,
@@ -202,12 +203,12 @@ class PlaybackManager(
         trackLookup = tracks.associateBy { it.id }
         val items = tracks.map { it.toMediaItem() }
         val mc = controller
+        _positionMs.value = startPositionMs.coerceAtLeast(0L)
         _state.update {
             it.copy(
                 queue = tracks,
                 currentIndex = safeIdx,
                 currentTrack = tracks[safeIdx],
-                positionMs = startPositionMs,
                 durationMs = tracks[safeIdx].durationMs,
             )
         }
@@ -243,7 +244,7 @@ class PlaybackManager(
             checkDeviceMediaVolume()
             mc.volume = 1.0f
             if (mc.mediaItemCount == 0 && _state.value.queue.isNotEmpty()) {
-                playQueue(_state.value.queue, _state.value.currentIndex.coerceAtLeast(0), _state.value.positionMs, true)
+                playQueue(_state.value.queue, _state.value.currentIndex.coerceAtLeast(0), _positionMs.value, true)
             } else {
                 mc.play()
             }
@@ -253,7 +254,7 @@ class PlaybackManager(
     fun seekTo(positionMs: Long) {
         val clamped = positionMs.coerceIn(0L, _state.value.durationMs.coerceAtLeast(0L))
         controller?.seekTo(clamped)
-        _state.update { it.copy(positionMs = clamped) }
+        _positionMs.value = clamped
         persistNow()
     }
 
