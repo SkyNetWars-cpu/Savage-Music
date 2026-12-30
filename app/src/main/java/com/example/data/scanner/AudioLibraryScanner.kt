@@ -207,10 +207,21 @@ class AudioLibraryScanner(
                 repository.getCachedTracksByIds(unchangedIds)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (_: Exception) {
-                emptyMap()
+            } catch (e: Exception) {
+                return@withContext LibraryScanResult.Error(
+                    "Не удалось прочитать кеш аудиобиблиотеки",
+                    e,
+                )
             }
         } else emptyMap()
+
+        // Never report a partial library as a successful scan when a cached row is missing.
+        // The caller can retain its previous deviceTracks and retry on the next scan.
+        if (cachedById.size != unchangedIds.size) {
+            return@withContext LibraryScanResult.Error(
+                "Кеш аудиобиблиотеки неполный: ожидалось ${unchangedIds.size}, получено ${cachedById.size} записей",
+            )
+        }
 
         val result = ArrayList<Track>(orderedIds.size)
         var fromCacheCount = 0
