@@ -1,0 +1,6 @@
+{
+  "name": "Savage Music",
+  "description": "Офлайн-аудиоплеер с премиальным float DSP-движком, 3D-звуком HRTF, AutoEq, 6 визуализаторами и студией звука в стиле жидкого стекла.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

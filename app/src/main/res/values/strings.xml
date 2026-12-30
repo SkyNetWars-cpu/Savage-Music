@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Savage Music</string>
+    <string name="playback_channel_name">Воспроизведение Savage Music</string>
+    <string name="playback_channel_desc">Управление воспроизведением музыки в фоновом режиме</string>
+    <string name="nav_library">Медиатека</string>
+    <string name="nav_player">Плеер</string>
+    <string name="nav_studio">Студия</string>
+    <string name="nav_settings">Настройки</string>
+</resources>
