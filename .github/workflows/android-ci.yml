@@ -22,7 +22,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -76,14 +76,14 @@ jobs:
       - name: Generate CI release keystore
         if: always()
         run: |
-          keytool -genkeypair -v \\
-            -keystore ci-release.keystore \\
-            -storepass ci-release-store-password \\
-            -alias upload \\
-            -keypass ci-release-key-password \\
-            -keyalg RSA \\
-            -keysize 2048 \\
-            -validity 10000 \\
+          keytool -genkeypair -v \
+            -keystore ci-release.keystore \
+            -storepass ci-release-store-password \
+            -alias upload \
+            -keypass ci-release-key-password \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
             -dname "CN=Savage Music CI,O=Savage Music,C=US"
 
       - name: Assemble Release APK
