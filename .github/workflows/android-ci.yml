@@ -80,7 +80,7 @@ jobs:
             -keystore ci-release.keystore \
             -storepass ci-release-store-password \
             -alias upload \
-            -keypass ci-release-key-password \
+            -keypass ci-release-store-password \
             -keyalg RSA \
             -keysize 2048 \
             -validity 10000 \
@@ -91,7 +91,7 @@ jobs:
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/ci-release.keystore
           STORE_PASSWORD: ci-release-store-password
-          KEY_PASSWORD: ci-release-key-password
+          KEY_PASSWORD: ci-release-store-password
         run: ./gradlew :app:assembleRelease --stacktrace --console=plain
 
       - name: Upload Release APK
