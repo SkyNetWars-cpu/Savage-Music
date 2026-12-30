@@ -68,9 +68,18 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.AppDestination
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.runtime.CompositionLocalProvider
 import com.example.ui.components.ClassicMiniPlayerBar
 import com.example.ui.components.DynamicIslandPill
 import com.example.ui.components.LivingCoverBackground
+import com.example.ui.components.LocalGlassBackdrop
+import com.example.ui.components.glassAmbientBlurSource
+import com.example.ui.components.glassContentBlurSource
+import com.example.ui.components.realLiquidGlass
+import com.example.ui.components.rememberGlassBackdropState
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.NowPlayingScreen
 import com.example.ui.screens.SettingsScreen
@@ -182,143 +191,164 @@ private fun SavageMusicRoot(vm: MainViewModel) {
         (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        // Full-bleed living background driven by the current album cover colors
-        LivingCoverBackground(
-            isPlaying = playback.isPlaying,
-            intensity = if (destination == AppDestination.PLAYER) 1.15f else 0.78f,
-        )
+    val backdropState = rememberGlassBackdropState()
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val bottomOverlayReserve = if (destination == AppDestination.PLAYER) {
+        navBottom
+    } else if (playback.currentTrack != null) {
+        navBottom + 148.dp
+    } else {
+        navBottom + 84.dp
+    }
 
-        Scaffold(
-            containerColor = Color.Transparent,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            bottomBar = {
-                if (destination != AppDestination.PLAYER) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        // Minimized player: Dynamic Island Pill OR Classic Liquid Glass Mini-Player
-                        playback.currentTrack?.let { currentTrack ->
-                            if (prefs.dynamicIslandEnabled) {
-                                DynamicIslandPill(
-                                    track = currentTrack,
-                                    isPlaying = playback.isPlaying,
-                                    onExpand = { vm.navigateTo(AppDestination.PLAYER) },
-                                    onTogglePlay = { vm.togglePlayPause() },
-                                    onNext = { vm.nextTrack() },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            } else {
-                                ClassicMiniPlayerBar(
-                                    track = currentTrack,
-                                    isPlaying = playback.isPlaying,
-                                    progress = progress,
-                                    onExpand = { vm.navigateTo(AppDestination.PLAYER) },
-                                    onTogglePlay = { vm.togglePlayPause() },
-                                    onNext = { vm.nextTrack() },
-                                )
-                            }
-                            Spacer(Modifier.height(10.dp))
+    CompositionLocalProvider(LocalGlassBackdrop provides backdropState) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Layer 1 + 2: Full-bleed living cover background + active screen recorded for real-time GPU blur!
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .glassContentBlurSource(backdropState),
+            ) {
+                LivingCoverBackground(
+                    isPlaying = playback.isPlaying,
+                    intensity = if (destination == AppDestination.PLAYER) 1.15f else 0.92f,
+                    modifier = Modifier.glassAmbientBlurSource(backdropState),
+                )
+
+                val screenInsets = PaddingValues(
+                    top = statusTop,
+                    bottom = bottomOverlayReserve,
+                )
+                AnimatedContent(
+                    targetState = destination,
+                    transitionSpec = {
+                        if (targetState == AppDestination.PLAYER) {
+                            (slideInVertically { it / 3 } + fadeIn()) togetherWith fadeOut()
+                        } else if (initialState == AppDestination.PLAYER) {
+                            fadeIn() togetherWith (slideOutVertically { it / 3 } + fadeOut())
+                        } else {
+                            fadeIn() togetherWith fadeOut()
                         }
+                    },
+                    label = "nav_content",
+                ) { screen ->
+                    when (screen) {
+                        AppDestination.LIBRARY -> LibraryScreen(
+                            state = library,
+                            currentTrackId = playback.currentTrack?.id,
+                            isPlaying = playback.isPlaying,
+                            favoriteIds = favoriteIds,
+                            onTabSelected = vm::setLibraryTab,
+                            onSearchChange = vm::setSearchQuery,
+                            onPlayTrack = vm::playTrack,
+                            onToggleFavorite = vm::toggleFavorite,
+                            onRequestPermission = requestAudioPermission,
+                            onPickFiles = pickAudioFiles,
+                            onRescan = vm::rescanLibrary,
+                            onSelectAlbum = vm::selectAlbumFilter,
+                            onSelectArtist = vm::selectArtistFilter,
+                            onSelectFolder = vm::selectFolderFilter,
+                            contentPadding = screenInsets,
+                        )
 
-                        LiquidGlassBottomNav(
-                            current = destination,
-                            onSelect = { vm.navigateTo(it) },
+                        AppDestination.PLAYER -> NowPlayingScreen(
+                            playback = playback,
+                            dsp = dsp,
+                            visualizerType = prefs.visualizerType,
+                            isFavorite = playback.currentTrack?.let { favoriteIds.contains(it.id) } ?: false,
+                            onCollapse = { vm.navigateTo(AppDestination.LIBRARY) },
+                            onOpenStudio = { vm.navigateTo(AppDestination.STUDIO) },
+                            onSelectVisualizer = vm::setVisualizerType,
+                            onTogglePlay = vm::togglePlayPause,
+                            onNext = vm::nextTrack,
+                            onPrev = vm::previousTrack,
+                            onSeek = vm::seekTo,
+                            onToggleShuffle = vm::toggleShuffle,
+                            onCycleRepeat = vm::cycleRepeat,
+                            onToggleFavorite = {
+                                playback.currentTrack?.id?.let { vm.toggleFavorite(it) }
+                            },
+                            contentPadding = screenInsets,
+                        )
+
+                        AppDestination.STUDIO -> StudioScreen(
+                            dsp = dsp,
+                            isPlaying = playback.isPlaying,
+                            profiles = profiles,
+                            onUpdateDsp = vm::updateDsp,
+                            onSelectEqPreset = vm::applyEqPreset,
+                            onEqBandChange = vm::setEqBand,
+                            onResetAll = vm::resetAllDspToBypass,
+                            onSaveProfile = vm::saveDspProfile,
+                            onApplyProfile = vm::applyDspProfile,
+                            onDeleteProfile = vm::deleteDspProfile,
+                            contentPadding = screenInsets,
+                        )
+
+                        AppDestination.SETTINGS -> SettingsScreen(
+                            prefs = prefs,
+                            onDynamicIslandChange = vm::setDynamicIslandEnabled,
+                            onVisualizerChange = vm::setVisualizerType,
+                            onFixCp1251Change = vm::setFixCp1251,
+                            onResumeChange = vm::setResumePlayback,
+                            onShowDemoChange = vm::setShowDemoTracks,
+                            onRescanLibrary = {
+                                if (!library.hasPermission) requestAudioPermission() else vm.rescanLibrary()
+                            },
+                            onPickFiles = pickAudioFiles,
+                            contentPadding = screenInsets,
                         )
                     }
                 }
-            },
-            modifier = Modifier.fillMaxSize(),
-        ) { innerPadding ->
-            val topInsetPadding = PaddingValues(
-                top = innerPadding.calculateTopPadding(),
-                bottom = innerPadding.calculateBottomPadding(),
-            )
-            AnimatedContent(
-                targetState = destination,
-                transitionSpec = {
-                    if (targetState == AppDestination.PLAYER) {
-                        (slideInVertically { it / 3 } + fadeIn()) togetherWith fadeOut()
-                    } else if (initialState == AppDestination.PLAYER) {
-                        fadeIn() togetherWith (slideOutVertically { it / 3 } + fadeOut())
-                    } else {
-                        fadeIn() togetherWith fadeOut()
+            }
+
+            // Layer 3: Floating sibling overlays (genuinely blur scrolling Layer 2 directly behind them!)
+            if (destination != AppDestination.PLAYER) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    playback.currentTrack?.let { currentTrack ->
+                        if (prefs.dynamicIslandEnabled) {
+                            DynamicIslandPill(
+                                track = currentTrack,
+                                isPlaying = playback.isPlaying,
+                                onExpand = { vm.navigateTo(AppDestination.PLAYER) },
+                                onTogglePlay = { vm.togglePlayPause() },
+                                onNext = { vm.nextTrack() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            ClassicMiniPlayerBar(
+                                track = currentTrack,
+                                isPlaying = playback.isPlaying,
+                                progress = progress,
+                                onExpand = { vm.navigateTo(AppDestination.PLAYER) },
+                                onTogglePlay = { vm.togglePlayPause() },
+                                onNext = { vm.nextTrack() },
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
                     }
-                },
-                label = "nav_content",
-            ) { screen ->
-                when (screen) {
-                    AppDestination.LIBRARY -> LibraryScreen(
-                        state = library,
-                        currentTrackId = playback.currentTrack?.id,
-                        isPlaying = playback.isPlaying,
-                        favoriteIds = favoriteIds,
-                        onTabSelected = vm::setLibraryTab,
-                        onSearchChange = vm::setSearchQuery,
-                        onPlayTrack = vm::playTrack,
-                        onToggleFavorite = vm::toggleFavorite,
-                        onRequestPermission = requestAudioPermission,
-                        onPickFiles = pickAudioFiles,
-                        onRescan = vm::rescanLibrary,
-                        onSelectAlbum = vm::selectAlbumFilter,
-                        onSelectArtist = vm::selectArtistFilter,
-                        onSelectFolder = vm::selectFolderFilter,
-                        contentPadding = topInsetPadding,
-                    )
 
-                    AppDestination.PLAYER -> NowPlayingScreen(
-                        playback = playback,
-                        dsp = dsp,
-                        visualizerType = prefs.visualizerType,
-                        isFavorite = playback.currentTrack?.let { favoriteIds.contains(it.id) } ?: false,
-                        onCollapse = { vm.navigateTo(AppDestination.LIBRARY) },
-                        onOpenStudio = { vm.navigateTo(AppDestination.STUDIO) },
-                        onSelectVisualizer = vm::setVisualizerType,
-                        onTogglePlay = vm::togglePlayPause,
-                        onNext = vm::nextTrack,
-                        onPrev = vm::previousTrack,
-                        onSeek = vm::seekTo,
-                        onToggleShuffle = vm::toggleShuffle,
-                        onCycleRepeat = vm::cycleRepeat,
-                        onToggleFavorite = {
-                            playback.currentTrack?.id?.let { vm.toggleFavorite(it) }
-                        },
-                        contentPadding = topInsetPadding,
-                    )
-
-                    AppDestination.STUDIO -> StudioScreen(
-                        dsp = dsp,
-                        isPlaying = playback.isPlaying,
-                        profiles = profiles,
-                        onUpdateDsp = vm::updateDsp,
-                        onSelectEqPreset = vm::applyEqPreset,
-                        onEqBandChange = vm::setEqBand,
-                        onResetAll = vm::resetAllDspToBypass,
-                        onSaveProfile = vm::saveDspProfile,
-                        onApplyProfile = vm::applyDspProfile,
-                        onDeleteProfile = vm::deleteDspProfile,
-                        contentPadding = topInsetPadding,
-                    )
-
-                    AppDestination.SETTINGS -> SettingsScreen(
-                        prefs = prefs,
-                        onDynamicIslandChange = vm::setDynamicIslandEnabled,
-                        onVisualizerChange = vm::setVisualizerType,
-                        onFixCp1251Change = vm::setFixCp1251,
-                        onResumeChange = vm::setResumePlayback,
-                        onShowDemoChange = vm::setShowDemoTracks,
-                        onRescanLibrary = {
-                            if (!library.hasPermission) requestAudioPermission() else vm.rescanLibrary()
-                        },
-                        onPickFiles = pickAudioFiles,
-                        contentPadding = topInsetPadding,
+                    LiquidGlassBottomNav(
+                        current = destination,
+                        onSelect = { vm.navigateTo(it) },
                     )
                 }
             }
+
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = statusTop + 8.dp, start = 16.dp, end = 16.dp),
+            )
         }
     }
 }
@@ -339,10 +369,15 @@ private fun LiquidGlassBottomNav(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(28.dp))
-            .background(Color(0xFF0C0F16).copy(alpha = 0.84f))
-            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(28.dp))
-            .padding(horizontal = 6.dp, vertical = 6.dp),
+            .realLiquidGlass(
+                shape = RoundedCornerShape(26.dp),
+                useFullContentBlur = true,
+                tintColor = Color(0xFF12151E),
+                scrimAlpha = 0.80f,
+                shadowElevation = 16.dp,
+                borderAlpha = 0.15f,
+            )
+            .padding(horizontal = 6.dp, vertical = 5.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -352,7 +387,9 @@ private fun LiquidGlassBottomNav(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(20.dp))
-                    .background(if (selected) palette.primary.copy(alpha = 0.18f) else Color.Transparent)
+                    .background(
+                        if (selected) palette.primary.copy(alpha = 0.16f) else Color.Transparent
+                    )
                     .clickable { onSelect(item.dest) }
                     .padding(vertical = 8.dp)
                     .testTag("nav_${item.dest.name.lowercase()}"),
@@ -362,14 +399,14 @@ private fun LiquidGlassBottomNav(
                     imageVector = if (selected) item.activeIcon else item.inactiveIcon,
                     contentDescription = item.label,
                     tint = if (selected) palette.primary else TextMuted,
-                    modifier = Modifier.size(22.dp),
+                    modifier = Modifier.size(21.dp),
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = item.label,
                     style = MaterialTheme.typography.labelSmall,
                     color = if (selected) TextPrimary else TextMuted,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1,
                 )
             }

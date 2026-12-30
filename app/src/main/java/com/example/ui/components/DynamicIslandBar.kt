@@ -63,19 +63,13 @@ fun DynamicIslandPill(
 
     Box(
         modifier = modifier
-            .shadow(10.dp, RoundedCornerShape(32.dp), ambientColor = palette.primary.copy(alpha = 0.2f))
-            .clip(RoundedCornerShape(32.dp))
-            .background(Color(0xFF07080C).copy(alpha = 0.94f))
-            .border(
-                width = 1.dp,
-                brush = Brush.horizontalGradient(
-                    listOf(
-                        palette.primary.copy(alpha = 0.55f),
-                        Color.White.copy(alpha = 0.22f),
-                        palette.secondary.copy(alpha = 0.45f),
-                    )
-                ),
-                shape = RoundedCornerShape(32.dp),
+            .realLiquidGlass(
+                shape = RoundedCornerShape(30.dp),
+                useFullContentBlur = true,
+                tintColor = Color(0xFF12151E),
+                scrimAlpha = 0.78f,
+                shadowElevation = 14.dp,
+                borderAlpha = 0.16f,
             )
             .clickable { onExpand() }
             .animateContentSize(spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow))
@@ -156,13 +150,19 @@ fun ClassicMiniPlayerBar(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalCoverPalette.current
-    LiquidGlassCard(
+    Box(
         modifier = modifier
             .fillMaxWidth()
+            .realLiquidGlass(
+                shape = RoundedCornerShape(18.dp),
+                useFullContentBlur = true,
+                tintColor = Color(0xFF12151E),
+                scrimAlpha = 0.78f,
+                shadowElevation = 12.dp,
+                borderAlpha = 0.14f,
+            )
+            .clickable { onExpand() }
             .testTag("classic_mini_player"),
-        shape = RoundedCornerShape(20.dp),
-        borderAlpha = 0.22f,
-        onClick = onExpand,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(

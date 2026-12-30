@@ -8,57 +8,67 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.example.R
 
+// Native Cyrillic editorial pairing: Manrope (headings) + Inter (UI) + IBM Plex Mono (audio metrics)
+val SavageDisplay = FontFamily(
+    Font(R.font.manrope, FontWeight.Normal),
+    Font(R.font.manrope, FontWeight.Medium),
+    Font(R.font.manrope, FontWeight.SemiBold),
+    Font(R.font.manrope, FontWeight.Bold),
+)
+
 val SavageSans = FontFamily(
-    Font(R.font.plus_jakarta_sans, FontWeight.Normal),
-    Font(R.font.plus_jakarta_sans, FontWeight.Medium),
-    Font(R.font.plus_jakarta_sans, FontWeight.SemiBold),
-    Font(R.font.plus_jakarta_sans, FontWeight.Bold),
+    Font(R.font.inter, FontWeight.Normal),
+    Font(R.font.inter, FontWeight.Medium),
+    Font(R.font.inter, FontWeight.SemiBold),
+    Font(R.font.inter, FontWeight.Bold),
 )
 
 val SavageMono = FontFamily(
-    Font(R.font.jetbrains_mono, FontWeight.Normal),
-    Font(R.font.jetbrains_mono, FontWeight.Medium),
-    Font(R.font.jetbrains_mono, FontWeight.Bold),
+    Font(R.font.ibm_plex_mono, FontWeight.Normal),
+    Font(R.font.ibm_plex_mono, FontWeight.Medium),
+    Font(R.font.ibm_plex_mono, FontWeight.Bold),
 )
 
 val SavageTypography = Typography(
     displaySmall = TextStyle(
-        fontFamily = SavageSans,
+        fontFamily = SavageDisplay,
         fontWeight = FontWeight.Bold,
-        fontSize = 28.sp,
-        lineHeight = 34.sp,
-        letterSpacing = (-0.5).sp,
+        fontSize = 27.sp,
+        lineHeight = 32.sp,
+        letterSpacing = (-0.6).sp,
     ),
     headlineMedium = TextStyle(
-        fontFamily = SavageSans,
-        fontWeight = FontWeight.Bold,
-        fontSize = 22.sp,
-        lineHeight = 28.sp,
+        fontFamily = SavageDisplay,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 21.sp,
+        lineHeight = 27.sp,
         letterSpacing = (-0.3).sp,
     ),
     headlineSmall = TextStyle(
-        fontFamily = SavageSans,
+        fontFamily = SavageDisplay,
         fontWeight = FontWeight.SemiBold,
         fontSize = 18.sp,
         lineHeight = 24.sp,
+        letterSpacing = (-0.2).sp,
     ),
     titleMedium = TextStyle(
         fontFamily = SavageSans,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        lineHeight = 22.sp,
+        fontSize = 15.sp,
+        lineHeight = 20.sp,
+        letterSpacing = (-0.1).sp,
     ),
     titleSmall = TextStyle(
         fontFamily = SavageSans,
         fontWeight = FontWeight.Medium,
         fontSize = 14.sp,
-        lineHeight = 20.sp,
+        lineHeight = 19.sp,
     ),
     bodyMedium = TextStyle(
         fontFamily = SavageSans,
         fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
+        fontSize = 13.5.sp,
+        lineHeight = 19.sp,
     ),
     bodySmall = TextStyle(
         fontFamily = SavageSans,
@@ -69,15 +79,15 @@ val SavageTypography = Typography(
     labelMedium = TextStyle(
         fontFamily = SavageMono,
         fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
+        fontSize = 11.5.sp,
+        lineHeight = 15.sp,
         letterSpacing = 0.2.sp,
     ),
     labelSmall = TextStyle(
         fontFamily = SavageMono,
         fontWeight = FontWeight.Normal,
         fontSize = 10.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.4.sp,
+        lineHeight = 13.sp,
+        letterSpacing = 0.3.sp,
     ),
 )

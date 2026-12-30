@@ -404,9 +404,10 @@ private fun TrackListRow(
 ) {
     val palette = LocalCoverPalette.current
     LiquidGlassCard(
-        shape = RoundedCornerShape(18.dp),
-        tint = if (isCurrent) palette.primary.copy(alpha = 0.14f) else Color(0xFF10141E).copy(alpha = 0.45f),
-        borderAlpha = if (isCurrent) 0.42f else 0.10f,
+        shape = RoundedCornerShape(16.dp),
+        tint = if (isCurrent) androidx.compose.ui.graphics.lerp(Color(0xFF13161E), palette.primary, 0.14f) else Color(0xFF13161E),
+        borderAlpha = if (isCurrent) 0.24f else 0.08f,
+        shadowElevation = if (isCurrent) 6.dp else 2.dp,
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()

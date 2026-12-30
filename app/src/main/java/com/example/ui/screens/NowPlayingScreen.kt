@@ -187,9 +187,10 @@ fun NowPlayingScreen(
             }
             AlbumArtwork(
                 track = track,
-                cornerRadius = if (visualizerType == VisualizerType.COVER_RING) 999.dp else 28.dp,
+                cornerRadius = if (visualizerType == VisualizerType.COVER_RING) 999.dp else 22.dp,
+                shadowElevation = if (playback.isPlaying) 22.dp else 10.dp,
                 modifier = Modifier
-                    .fillMaxWidth(if (visualizerType == VisualizerType.COVER_RING) 0.72f else 0.96f)
+                    .fillMaxWidth(if (visualizerType == VisualizerType.COVER_RING) 0.72f else 0.94f)
                     .aspectRatio(1f)
                     .scale(artScale),
             )
@@ -335,14 +336,15 @@ fun NowPlayingScreen(
             }
             Box(
                 modifier = Modifier
-                    .size(74.dp)
-                    .shadow(16.dp, CircleShape, ambientColor = palette.primary.copy(alpha = 0.5f))
-                    .clip(CircleShape)
-                    .background(
-                        Brush.linearGradient(
-                            listOf(palette.primary, palette.secondary)
-                        )
+                    .size(72.dp)
+                    .shadow(
+                        elevation = 14.dp,
+                        shape = CircleShape,
+                        ambientColor = palette.primary.copy(alpha = 0.35f),
+                        spotColor = Color.Black.copy(alpha = 0.7f),
                     )
+                    .clip(CircleShape)
+                    .background(TextPrimary)
                     .clickable { onTogglePlay() }
                     .testTag("player_play_pause_button"),
                 contentAlignment = Alignment.Center,
@@ -350,8 +352,8 @@ fun NowPlayingScreen(
                 Icon(
                     imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                     contentDescription = if (playback.isPlaying) "Пауза" else "Воспроизвести",
-                    tint = Color(0xFF06070A),
-                    modifier = Modifier.size(38.dp),
+                    tint = Color(0xFF0A0B0F),
+                    modifier = Modifier.size(34.dp),
                 )
             }
             IconButton(

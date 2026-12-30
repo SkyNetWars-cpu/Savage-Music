@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.MusicNote
@@ -44,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -60,11 +60,11 @@ import coil.compose.AsyncImage
 import com.example.data.model.Track
 import com.example.ui.theme.CoverPalette
 import com.example.ui.theme.ElectricAzure
-import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassWhiteLow
 import com.example.ui.theme.IceCyan
 import com.example.ui.theme.LocalCoverPalette
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.SmokedGlassBase
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -75,7 +75,8 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Extracts a vivid dark-compatible CoverPalette from either a bundled drawable or Content Uri bitmap.
+ * Extracts a gentle, muted dark-harmonized CoverPalette from album artwork
+ * so the background feels calm and cohesive rather than harsh neon.
  */
 suspend fun extractCoverPalette(context: Context, track: Track?): CoverPalette =
     withContext(Dispatchers.IO) {
@@ -97,20 +98,20 @@ suspend fun extractCoverPalette(context: Context, track: Track?): CoverPalette =
 
         try {
             val palette = Palette.from(bitmap).maximumColorCount(16).generate()
-            val primaryInt = palette.getVibrantColor(
-                palette.getLightVibrantColor(palette.getDominantColor(0xFF56CCF2.toInt()))
+            val primaryInt = palette.getMutedColor(
+                palette.getVibrantColor(palette.getDominantColor(0xFFA4B8F5.toInt()))
             )
-            val secondaryInt = palette.getMutedColor(
-                palette.getDarkVibrantColor(0xFF3A86FF.toInt())
+            val secondaryInt = palette.getDarkVibrantColor(
+                palette.getMutedColor(0xFFC5AED9.toInt())
             )
-            val tertiaryInt = palette.getLightMutedColor(0xFFFFB454.toInt())
-            val darkInt = palette.getDarkMutedColor(0xFF0C1422.toInt())
+            val tertiaryInt = palette.getLightMutedColor(0xFFDEC4A2.toInt())
+            val darkInt = palette.getDarkMutedColor(0xFF141824.toInt())
 
-            // Ensure high contrast & vividness against pure obsidian background
-            val p = lerp(Color(primaryInt), IceCyan, 0.22f)
-            val s = lerp(Color(secondaryInt), ElectricAzure, 0.25f)
-            val t = lerp(Color(tertiaryInt), WarmAmber, 0.30f)
-            val d = lerp(Color(darkInt), ObsidianBg, 0.55f)
+            // Blend heavily with gentle muted anchors to avoid jarring oversaturated tones
+            val p = lerp(Color(primaryInt), IceCyan, 0.52f)
+            val s = lerp(Color(secondaryInt), ElectricAzure, 0.56f)
+            val t = lerp(Color(tertiaryInt), WarmAmber, 0.62f)
+            val d = lerp(Color(darkInt), ObsidianBg, 0.62f)
             CoverPalette(primary = p, secondary = s, tertiary = t, darkWash = d)
         } catch (_: Exception) {
             CoverPalette()
@@ -120,7 +121,7 @@ suspend fun extractCoverPalette(context: Context, track: Track?): CoverPalette =
     }
 
 /**
- * Animated living mesh background driven by the extracted colors of the current album artwork.
+ * Soft atmospheric background derived gently from the active album artwork.
  */
 @Composable
 fun LivingCoverBackground(
@@ -129,9 +130,9 @@ fun LivingCoverBackground(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalCoverPalette.current
-    val primary by animateColorAsState(palette.primary, tween(800), label = "bg_p")
-    val secondary by animateColorAsState(palette.secondary, tween(1000), label = "bg_s")
-    val darkWash by animateColorAsState(palette.darkWash, tween(800), label = "bg_d")
+    val primary by animateColorAsState(palette.primary, tween(900), label = "bg_p")
+    val secondary by animateColorAsState(palette.secondary, tween(1100), label = "bg_s")
+    val darkWash by animateColorAsState(palette.darkWash, tween(900), label = "bg_d")
 
     val phase = if (isPlaying) {
         val transition = rememberInfiniteTransition(label = "living_bg")
@@ -139,30 +140,30 @@ fun LivingCoverBackground(
             initialValue = 0f,
             targetValue = (Math.PI * 2.0).toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(18000, easing = FastOutSlowInEasing),
+                animation = tween(22000, easing = FastOutSlowInEasing),
                 repeatMode = RepeatMode.Reverse,
             ),
             label = "living_phase",
         )
         animated
     } else {
-        0.7f
+        0.9f
     }
 
     Canvas(modifier = modifier.fillMaxSize()) {
         drawRect(
             brush = Brush.verticalGradient(
-                colors = listOf(darkWash, ObsidianBg, Color(0xFF040508)),
+                colors = listOf(darkWash, ObsidianBg, Color(0xFF07080B)),
             )
         )
         val w = size.width
         val h = size.height
-        val alphaBoost = intensity.coerceIn(0.25f, 1.0f)
+        val boost = intensity.coerceIn(0.4f, 1.0f)
 
-        val orb1 = Offset(w * (0.28f + 0.12f * cos(phase)), h * (0.18f + 0.06f * sin(phase)))
+        val orb1 = Offset(w * (0.22f + 0.12f * cos(phase)), h * (0.14f + 0.05f * sin(phase)))
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(primary.copy(alpha = 0.24f * alphaBoost), Color.Transparent),
+                colors = listOf(primary.copy(alpha = 0.24f * boost), Color.Transparent),
                 center = orb1,
                 radius = w * 0.85f,
             ),
@@ -170,28 +171,29 @@ fun LivingCoverBackground(
             center = orb1,
         )
 
-        val orb2 = Offset(w * (0.78f - 0.14f * sin(phase * 0.8f)), h * (0.50f + 0.08f * cos(phase)))
+        val orb2 = Offset(w * (0.82f - 0.12f * sin(phase * 0.8f)), h * (0.58f + 0.06f * cos(phase)))
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(secondary.copy(alpha = 0.20f * alphaBoost), Color.Transparent),
+                colors = listOf(secondary.copy(alpha = 0.18f * boost), Color.Transparent),
                 center = orb2,
-                radius = w * 0.85f,
+                radius = w * 0.90f,
             ),
-            radius = w * 0.85f,
+            radius = w * 0.90f,
             center = orb2,
         )
     }
 }
 
 /**
- * Translucent Liquid Glass card container with subtle specular top edge highlight.
+ * Refined dark smoked glass card with real elevation drop shadow and delicate 0.7dp edge.
  */
 @Composable
 fun LiquidGlassCard(
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(24.dp),
-    tint: Color = Color(0xFF141822).copy(alpha = 0.56f),
-    borderAlpha: Float = 0.16f,
+    shape: Shape = RoundedCornerShape(18.dp),
+    tint: Color = SmokedGlassBase,
+    borderAlpha: Float = 0.12f,
+    shadowElevation: Dp = 6.dp,
     onClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
@@ -205,26 +207,13 @@ fun LiquidGlassCard(
 
     Box(
         modifier = modifier
-            .clip(shape)
-            .background(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.09f),
-                        tint,
-                        Color(0xFF0A0D13).copy(alpha = 0.72f),
-                    )
-                )
-            )
-            .border(
-                width = 1.dp,
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = borderAlpha * 1.4f),
-                        Color.White.copy(alpha = borderAlpha * 0.45f),
-                        Color.White.copy(alpha = borderAlpha * 0.18f),
-                    )
-                ),
+            .realLiquidGlass(
                 shape = shape,
+                useFullContentBlur = false,
+                tintColor = tint,
+                scrimAlpha = 0.72f,
+                shadowElevation = shadowElevation,
+                borderAlpha = borderAlpha,
             )
             .then(clickableMod),
         content = content,
@@ -235,7 +224,8 @@ fun LiquidGlassCard(
 fun AlbumArtwork(
     track: Track?,
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 20.dp,
+    cornerRadius: Dp = 16.dp,
+    shadowElevation: Dp = 0.dp,
     contentDescription: String = "Обложка альбома",
 ) {
     val shape = RoundedCornerShape(cornerRadius)
@@ -247,13 +237,19 @@ fun AlbumArtwork(
 
     Box(
         modifier = modifier
-            .clip(shape)
-            .background(
-                Brush.linearGradient(
-                    listOf(Color(0xFF1B2230), Color(0xFF0E121A))
-                )
+            .then(
+                if (shadowElevation > 0.dp) {
+                    Modifier.shadow(
+                        elevation = shadowElevation,
+                        shape = shape,
+                        ambientColor = Color.Black.copy(alpha = 0.7f),
+                        spotColor = Color.Black.copy(alpha = 0.8f),
+                    )
+                } else Modifier
             )
-            .border(1.dp, Color.White.copy(alpha = 0.14f), shape),
+            .clip(shape)
+            .background(Color(0xFF181B24))
+            .border(0.6.dp, Color.White.copy(alpha = 0.14f), shape),
         contentAlignment = Alignment.Center,
     ) {
         if (model != null) {
@@ -269,16 +265,13 @@ fun AlbumArtwork(
             Icon(
                 imageVector = Icons.Rounded.MusicNote,
                 contentDescription = contentDescription,
-                tint = LocalCoverPalette.current.primary.copy(alpha = 0.8f),
-                modifier = Modifier.size(28.dp),
+                tint = LocalCoverPalette.current.primary.copy(alpha = 0.75f),
+                modifier = Modifier.size(24.dp),
             )
         }
     }
 }
 
-/**
- * Reusable DSP effect row featuring title, subtitle, live % readout, toggle switch, and strength slider.
- */
 @Composable
 fun DspEffectControlCard(
     title: String,
@@ -294,17 +287,17 @@ fun DspEffectControlCard(
 ) {
     LiquidGlassCard(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        borderAlpha = if (enabled) 0.28f else 0.12f,
-        tint = if (enabled) accentColor.copy(alpha = 0.08f) else Color(0xFF121620).copy(alpha = 0.56f),
+        shape = RoundedCornerShape(18.dp),
+        borderAlpha = if (enabled) 0.22f else 0.10f,
+        tint = if (enabled) lerp(SmokedGlassBase, accentColor, 0.08f) else SmokedGlassBase,
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleSmall,
@@ -316,7 +309,7 @@ fun DspEffectControlCard(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = TextMuted,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -331,26 +324,25 @@ fun DspEffectControlCard(
                         checked = enabled,
                         onCheckedChange = onEnabledChange,
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color(0xFF06070A),
+                            checkedThumbColor = Color(0xFF0A0B0F),
                             checkedTrackColor = accentColor,
                             uncheckedThumbColor = TextSecondary,
                             uncheckedTrackColor = GlassWhiteLow,
-                            uncheckedBorderColor = GlassBorder,
+                            uncheckedBorderColor = Color.White.copy(alpha = 0.12f),
                         ),
                     )
                 }
             }
-            Spacer(Modifier.height(4.dp))
             Slider(
                 value = value,
                 onValueChange = onValueChange,
                 valueRange = valueRange,
                 colors = SliderDefaults.colors(
-                    thumbColor = if (enabled) Color.White else TextMuted,
-                    activeTrackColor = if (enabled) accentColor else TextMuted.copy(alpha = 0.45f),
-                    inactiveTrackColor = Color.White.copy(alpha = 0.12f),
+                    thumbColor = if (enabled) TextPrimary else TextMuted,
+                    activeTrackColor = if (enabled) accentColor else TextMuted.copy(alpha = 0.35f),
+                    inactiveTrackColor = Color.White.copy(alpha = 0.10f),
                 ),
-                modifier = Modifier.fillMaxWidth().height(36.dp),
+                modifier = Modifier.fillMaxWidth().height(32.dp),
             )
         }
     }
