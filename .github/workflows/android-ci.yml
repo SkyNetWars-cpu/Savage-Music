@@ -73,6 +73,36 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Generate CI release keystore
+        if: always()
+        run: |
+          keytool -genkeypair -v \\
+            -keystore ci-release.keystore \\
+            -storepass ci-release-store-password \\
+            -alias upload \\
+            -keypass ci-release-key-password \\
+            -keyalg RSA \\
+            -keysize 2048 \\
+            -validity 10000 \\
+            -dname "CN=Savage Music CI,O=Savage Music,C=US"
+
+      - name: Assemble Release APK
+        if: always()
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/ci-release.keystore
+          STORE_PASSWORD: ci-release-store-password
+          KEY_PASSWORD: ci-release-key-password
+        run: ./gradlew :app:assembleRelease --stacktrace --console=plain
+
+      - name: Upload Release APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: savage-music-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload test reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
